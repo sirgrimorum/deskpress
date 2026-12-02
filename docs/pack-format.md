@@ -179,10 +179,10 @@ with canonical keys, whatever the pack calls them.
 
 | module | names | what they hold |
 | --- | --- | --- |
-| `timeline` | `day`, `block`, `next`, `days`, `tomorrow` | today's day with its blocks in force, its `choice`, `started` (a timed block has begun) and `time` (the time on the day's own clock); the last block whose time has come, until its `until` (the last of the day with none, for its `lasts`); the first one still to come; every day; the day after today, with `first`, its first timed block. A block is `{time, text, state, event, ...its map}`, where `event` is its calendar id, `{date}.{list}.{n}`: the list is `blocks`, `fixed`, `option-{id}` or `added`, and `n` its place in that list. The day is then rebuilt from the device's own edits, `plan.<event>` and `added.<date>`. Its `blocks` also hold a leg before each block at a different place than the one before: `{time, until, text, duration, leg: true, late, from, to}`, from the place's `legs` or estimated, and `late` when it starts before the block it leaves is over. Every timed entry has `lasts`, its minutes ([decision 0032](decisions/0032-the-day-on-one-page.md)) |
+| `timeline` | `day`, `block`, `next`, `days`, `tomorrow` | today's day with its blocks in force, its `choice`, `started` (a timed block has begun) and `time` (the time on the day's own clock); the last block whose time has come, until its `until` (the last of the day with none, for its `lasts`); the first one still to come; every day; the day after today, with `first`, its first timed block. A block is `{time, text, state, event, ...its map}`, where `event` is its calendar id, `{date}.{id}` when the block has an `id`, else `{date}.{list}.{n}`: the list is `blocks`, `fixed`, `option-{id}` or `added`, and `n` its place in that list. The day is then rebuilt from the device's own edits, `plan.<event>` and `added.<date>`. Its `blocks` also hold a leg before each block at a different place than the one before: `{time, until, text, duration, leg: true, late, from, to}`, from the place's `legs` or estimated, and `late` when it starts before the block it leaves is over. Every timed entry has `lasts`, its minutes ([decision 0032](decisions/0032-the-day-on-one-page.md)), and `fixed` when it cannot move. When the day splits into two sets of `for` or more, the day has `tracks`, a name for each set, and each entry with a `for` its `track`, the place of its set; legs, `lasts` and a move stay on a track ([decision 0039](decisions/0039-the-day-as-a-calendar.md)) |
 | `choices` | `decision` | the first decision due and unanswered, else the first one due, else the next one coming: `{date, title, options, recommended, choice, due, answered}` plus the decision's own keys. Due from `when` at `at` until its day is over, on the decision's clock |
-| `people` | `holder`, `people` | the person holding the phone (the host's, else the one stored as `holder`; a valid stamp stored as `holder_until` sets the watch until it runs out), and everyone |
-| `places` | `place`, `here`, `away`, `chart`, `area` | where the current block happens; the place the device is inside, the block's own when it is one of them, else the smallest; and whether the device knows where it is and is out of the block place's region. Both places carry their `id` ([decision 0020](decisions/0020-location.md)). `chart` is the day on plain paper: `{points, path, route, span_m}`, `route` being every stop in order as `{lat, lon, name}`, null when no place the day names has an `at` ([decision 0026](decisions/0026-maps.md)). `area` is the block's place up close: its points that have an `at`, charted the same way, `path` and `route` empty unless the place is `in_order`, null when none has one ([decision 0031](decisions/0031-maps-to-guide-by.md)) |
+| `people` | `holder`, `people` | the person holding the phone (the host's, else the one stored as `holder`; a valid stamp stored as `holder_until` sets the watch until it runs out, for a template that wants one), and everyone |
+| `places` | `place`, `here`, `away`, `chart`, `area`, `hunt` | where the current block happens; the place the device is inside, the block's own when it is one of them, else the smallest; and whether the device knows where it is and is out of the block place's region. Both places carry their `id` ([decision 0020](decisions/0020-location.md)). `chart` is the day from now on, past blocks left out, on plain paper: `{points, path, route, span_m}`, `route` being every stop in order as `{lat, lon, name}`, null when no place the day names has an `at` ([decision 0026](decisions/0026-maps.md)). `area` is the block's place up close: its points that have an `at`, charted the same way, `path` and `route` empty unless the place is `in_order`, null when none has one ([decision 0031](decisions/0031-maps-to-guide-by.md)). `hunt` is the place's treasure hunt: `{step, of, clue, there, done, found}`, `found` the clue points found so far, counted in the fact `hunt.<place>`, null when no point has a `clue` ([decision 0040](decisions/0040-a-treasure-hunt-one-clue-at-a-time.md)) |
 | `alerts` | `alerts` | the ones showing now for the person holding the phone, most severe first: from `notify_from` (else the start of their day) to `until` (else the end of their day), on the alert's clock; one with a `repeat` each day it falls, and none with `status: done` |
 | `jet_lag` | `jet_lag` | today's entry in its own `zone`, null on a day with none: `{date, steps, now, next}`, each step with its `state` (`note`, `past`, `now`, `next`) and, on a `bed` or `sleep` step the plan runs past, `clash`, the text of that block ([decision 0033](decisions/0033-the-trip-around-the-days.md)) |
 | `tasks` | `tasks` | `{open, items}`: every task not marked done, by deadline and the undated last, each with `fact` (`task.<id>`, what ticks it), `done`, `late` (past its deadline on its clock, not ticked) and `about`, its deadline and who; `open` counts the ones not ticked |
@@ -269,20 +269,25 @@ takes `{block, by}`, an `event` id and whole minutes, and moves the block; `time
 as its hours, or nothing when it does not fit. `timeline.drop` and `timeline.restore` take
 `{block}`; `timeline.add` takes `{date, time, text}`. Arguments that make no sense write nothing.
 
-The commands the Android host runs: `device.unlock` (asks for the fingerprint or the device
+The commands the Android host runs: `clock.try` (sets the pretend clock to `date` and `time` and the pretend place to `place`'s region, decision 0038), `device.unlock` (asks for the fingerprint or the device
 credential, then runs the action named in `then`), `phone.call` (opens the dialer with `number`),
 `document.open` (shows the pack's `file` full screen under `title`), `location.get` (runs the
-action named in `then` with the device's position as `$arg`, `{lat, lon}`), `map.open` (a map
+action named in `then` with the device's position as `$arg`, `{lat, lon}`), `link.open` (an https `url` in the browser), `map.open` (a map
 app at `lat`, `lon`, pinned with `label`), `map.route` (the `stops`, a list of `{lat, lon, name}`,
 in order as directions; the navigator named in Settings when it takes the link, else whatever the
 phone offers), `climate.sync` (fetches the module's `sync` now,
 decision 0022) and `calendar.sync` (writes the events within `scope`,
 an event id, a date, or the whole trip when left out, into a calendar the person picks once per
 pack, after showing what it would add, change and remove; decision 0021). `assistant.ask` takes
-`question` and `facts` and runs the action named in `then` with the model's words as `$arg`: empty
-on a phone with no model of its own, and empty when it fails, so the pack shows nothing. The orders
+`question`, `facts` and `near`, and runs the action named in `then` with `{says, sources}`: the
+model's words, empty when it fails, and the pages it read, `{title, url}`. Online it may search the
+web near the device's neighbourhood and city, else, or under a pretend clock, near `near` ([decision 0043](decisions/0043-a-question-searched-on-the-web.md)). The orders
 are the host's and the pack's facts go under them as data, never as part of them
-([decision 0027](decisions/0027-the-assistant.md)).
+([decision 0027](decisions/0027-the-assistant.md)). `assistant.change` takes `request`, `facts` and
+`actions`, a text naming the actions offered and their arguments, and runs `then` with
+`{says, fits}`: the model's sentence, and whether the engine would store its action. Nothing is
+kept until `assistant.apply` runs that action. With no model on the phone, the one picked in
+Settings answers both, with the person's key ([decision 0041](decisions/0041-an-assistant-online.md)).
 
 Any mapping effect takes `if: expr` and is skipped when it is false. `$arg` is the value the
 component sent: any component with an `on_tap` sends its `value` prop. After the effects run, the rules decide again
@@ -292,7 +297,7 @@ with the stored facts, so a `store` can move the app to another screen.
 
 The closed set a layout can use. Every prop takes an expression, and a YAML list is taken as it
 is written, like `skip: [time, text]`; colors, sizes and fonts come from the theme and cannot be
-set here.
+set here, a `Sprite`'s pixels aside.
 
 | component | what it draws |
 | --- | --- |
@@ -308,12 +313,13 @@ set here.
 | `Check` | a line to tick off: `text`, `caption` a muted line under it, and `checked` for the box. A tap sends its `value` |
 | `Field` | a line to type on: `label` above, `hint` when empty; every keystroke sends the typed text as `on_change` |
 | `Map` | pins at their fractions of a drawing: `points` as `{name, x, y, lat, lon, state}` with `x` and `y` from 0 to 1 and `lat` and `lon` optional, `path` joining them in order, `image` a picture the pack carries, `caption`, and `span` metres as a scale line. When the pins carry `lat` and `lon`, a tap opens them on a real map, full screen, in the card's words: `open` for the link and the title, `pick` before a pin is picked, `follow`, and `unplaced` when the phone has no position; English when left out |
-| `Day` | the day on one page: `blocks` as rows as tall as their `lasts`, legs smaller, the one equal to `picked` tinted. A tap sends the block's `event` as `on_tap`. The page is a time axis: dragging a row by its handle, labelled `move`, sends `on_move` with `{block, by}`, and the picked row's top or bottom edge sends `on_resize` with `{block, edge, by}`, in steps of 15 minutes, over a green or red placeholder. `earlier`, `later`, `shorter` and `longer` label the same steps for TalkBack |
+| `Sprite` | a pixel drawing: `rows`, a list of texts with one character per pixel, `.` or a space for none, and `colors`, each character's color as `#RRGGBB`. Drawn about 84dp wide, with square pixels |
+| `Day` | the day as a calendar: `blocks` on one scale with a ruler of hours, as tall as their `lasts`, legs behind, the one equal to `picked` tinted; a now line at `now`; a column per name in `tracks`; a `fixed` block striped and labelled `fixed`. A tap sends the block's `event` as `on_tap`. Dragging a block by its handle, labelled `move`, sends `on_move` with `{block, by}`, and the picked row's top or bottom edge sends `on_resize` with `{block, edge, by}`, in steps of 15 minutes, over a green or red placeholder. `earlier`, `later`, `shorter` and `longer` label the same steps for TalkBack |
 | `Missing` | a fact nobody confirmed, drawn as a striped hole |
 | `Auto` | expands a mapping by the unknown key rule, one node per key; a list is a `Card` per item, and any other value one `Card`. `skip: [keys]` leaves keys out |
 | `Group` | a titled box around the components in its own `layout`; left out when nothing inside is drawn |
 | `Dialog` | `title` small and `text` large, over the screen, with `close` as the button's label; closing it sends `on_close`, which it needs. Give it an `if`, or it never goes |
-| `Screen` | the frame: `title` in the top bar, `on_back` as a round button, every other `on_<event>` as a pill labelled by the prop of that name; `foot_label`, `foot_time` and `foot` in the bottom bar; `alarm: true` signals an audible/haptic alert to the host |
+| `Screen` | the frame: `title` in the top bar, `on_back` as a round button, every other `on_<event>` as a pill labelled by the prop of that name; `foot_label`, `foot_time` and `foot` in the bottom bar, and a tap on it runs `on_foot`; `alarm: true` signals an audible/haptic alert to the host |
 
 A component is a one-key mapping, `Kind: {props}`. A prop is an expression; a text with `{` in it
 is a text template, like `"Next, {next.time}"`. `on_<event>: action` names an action of the same screen.
@@ -406,7 +412,9 @@ The third element is what turns a line of text into a real moment:
 | `place` | id in `places`, where `during` and `parking` come from | the screen keeps the block's own text |
 | `for` | person ids this block belongs to | everyone |
 | `guide` | who is offered the chance to present this moment | nobody, and the kid screen does not appear |
+| `id` | a stable name for the block, lowercase letters, digits and `_`, once a day: an edit to it holds when the pack changes around it | the block is known by its place in its list |
 | `until` | closes the moment before the next block starts | the next block closes it; the last one lasts an hour |
+| `duration` | how long it takes, as said. When it says hours or minutes (`40 min`, `1 h 15`) it is the block's length on the Day | the block lasts to `until`, else to the next one it shares a person with |
 | `zone` | the clock of this block, like a flight's departure | the day's `zone` |
 | `until_zone` | the clock of `until`, like a flight's arrival; `until` may then read earlier than the time, and ends the next day when that falls before the block | the block's zone |
 | `locked` | an hour that cannot move: a booked train, a timed entry. A resize before it stops here | the hour is treated as soft |
@@ -500,6 +508,7 @@ places:
       - id: cloister
         name: The small cloister
         at: {lat: 38.7245, lon: -9.1141}   # optional: puts the point on the place's map
+        clue: "Find the quietest bench"     # optional: makes it a step of the place's hunt
 ```
 
 A point with an `at` is a pin on the place's map, which a person can walk the family around
@@ -520,6 +529,11 @@ family, a `question` with its `answer` behind a tap, and a `challenge`. Each key
       answer: "They keep the walls cool and dry."
       challenge: "Find a tile with a bird."
 ```
+
+Points with a `clue` are the place's treasure hunt, in their order
+([decision 0040](decisions/0040-a-treasure-hunt-one-clue-at-a-time.md)). A child gets one clue at a
+time; the next comes once the phone is at the clue's `at`, or an adult unlocks to say it was found.
+Only a clue's `at` may have a `radius_m`, how near counts as found; 30 when left out.
 
 `points` is where kid mode earns its keep: in kid mode the sheet is **filtered**, not translated.
 Only points with `for_kids` appear, and that text is what shows. A point without it is not a gap to
@@ -553,7 +567,8 @@ people:
 `adult` decides the mode, and it is not a setting anyone can flip. `theme` names the theme drawn
 while that person holds the phone, and `language`, a tag like `pt-BR`, picks the words a question is
 offered in while they hold it, falling back to the pack's. Who is holding the phone is chosen once
-and changed on the handoff screen.
+and changed on the handoff screen. `sprite`, optional, is their pixel drawing as a `Sprite`'s
+`rows` and `colors`, like `{rows: [".a.", aaa], colors: {a: "#FF9EC4"}}`.
 
 ## alerts
 
@@ -635,7 +650,7 @@ documents:
     title: Travel insurance
     for: rita                        # person id: whose it is
     file: files/insurance-rita.pdf   # inside the pack folder
-    ticket: bookings.azulejo         # optional. Listed on the ticket of a block with this ticket
+    ticket: bookings.azulejo         # optional. Listed on the ticket of a block with this ticket, and on the lock screen while it is due
     call:                            # label: number. Buttons that come before the file
       Assistance: "+1 555 0100"
       Emergency: "112"

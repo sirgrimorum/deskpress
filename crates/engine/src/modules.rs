@@ -8,6 +8,7 @@ pub(crate) mod jet_lag;
 mod log;
 pub(crate) mod plan;
 pub(crate) mod tasks;
+mod tickets;
 pub(crate) mod travel;
 
 use std::cmp::Reverse;
@@ -50,33 +51,72 @@ fn id(v: &Value) -> String {
 /// Whether a block is for the person holding the phone: its `for` names them, one id or a list,
 /// or it has no `for`, or nobody holds the phone.
 fn holds(block: &Map, holder: &str) -> bool {
-    let Some(whom) = block.get("for") else {
-        return true;
-    };
-    holder.is_empty()
-        || match whom {
-            Value::List(ids) => ids.iter().any(|p| text(Some(p)) == holder),
-            one => text(Some(one)) == holder,
-        }
+    holder.is_empty() || block.get("for").is_none() || whom(block).iter().any(|p| p == holder)
+}
+
+/// The people a block's `for` names, one id or a list; none for a block that is everyone's.
+pub(crate) fn whom(block: &Map) -> Vec<String> {
+    match block.get("for") {
+        Some(Value::List(ids)) => ids.iter().map(|p| text(Some(p))).collect(),
+        Some(one) => vec![text(Some(one))],
+        None => Vec::new(),
+    }
+}
+
+/// Whether two blocks are on one track of the day: either is everyone's, or a person is in both.
+pub(crate) fn shares(a: &Map, b: &Map) -> bool {
+    let (a, b) = (whom(a), whom(b));
+    a.is_empty() || b.is_empty() || a.iter().any(|p| b.contains(p))
 }
 
 /// The circle of a place's `at`, when it has both coordinates. The radius defaults to 100 metres.
 pub(crate) fn region(id: &str, at: &Value) -> Option<Region> {
+    circle(id, at, 100.0)
+}
+
+/// The circle of an `at`, `radius_m` wide or else `around`.
+fn circle(id: &str, at: &Value, around: f64) -> Option<Region> {
     let number = |k: &str| match at.get(k) {
         Some(Value::Number(n)) => Some(*n),
         _ => None,
     };
     let (lat, lon) = (number("lat")?, number("lon")?);
-    Some(Region { id: id.to_owned(), lat, lon, radius_m: number("radius_m").unwrap_or(100.0) })
+    Some(Region { id: id.to_owned(), lat, lon, radius_m: number("radius_m").unwrap_or(around) })
+}
+
+/// The points of a place, its own or the ones of its `during`.
+fn points(place: &Value) -> &[Value] {
+    let points = place.get("points").filter(|p| **p != Value::Null);
+    points
+        .or_else(|| place.get("during")?.get("points"))
+        .and_then(Value::as_list)
+        .unwrap_or_default()
+}
+
+/// A treasure hunt at a place: its points with a `clue`, in order, one at a time, `found` of them
+/// found. The next one's spot, 30 metres when it says no radius, is the region to watch for it.
+fn hunt(place: &Value, found: usize, inside: &[String]) -> (Value, Option<Region>) {
+    let steps: Vec<&Value> = points(place).iter().filter(|p| truthy(p.get("clue"))).collect();
+    if steps.is_empty() {
+        return (Value::Null, None);
+    }
+    let found = found.min(steps.len());
+    let id = format!("{}#{}", text(place.get("id")), found + 1);
+    let next = steps.get(found);
+    let spot = next.and_then(|p| circle(&id, p.get("at")?, 30.0));
+    let mut m = Map::default();
+    m.set("step", Value::Number((found + 1).min(steps.len()) as f64));
+    m.set("of", Value::Number(steps.len() as f64));
+    m.set("clue", next.and_then(|p| p.get("clue")).cloned().unwrap_or(Value::Null));
+    m.set("there", Value::Bool(spot.is_some() && inside.contains(&id)));
+    m.set("done", Value::Bool(next.is_none()));
+    m.set("found", Value::List(steps[..found].iter().map(|p| (*p).clone()).collect()));
+    (Value::Map(m), spot)
 }
 
 /// The place up close: its points that have an `at`, joined only when it is `in_order`.
 fn area(place: &Value) -> Value {
-    let points = place.get("points").filter(|p| **p != Value::Null);
-    let points = points.or_else(|| place.get("during")?.get("points"));
-    let pins: Vec<chart::Pin> = points
-        .and_then(Value::as_list)
-        .unwrap_or_default()
+    let pins: Vec<chart::Pin> = points(place)
         .iter()
         .enumerate()
         .filter_map(|(i, p)| {
@@ -281,7 +321,8 @@ impl<'a> Run<'a> {
         let date = self.date_of(day);
         let blocks = self.in_force(day, chosen, true);
         let mut m = self.canon(day, "day");
-        let page = self.page(&date, day, &blocks);
+        let mut page = self.page(&date, day, &blocks);
+        self.tracks(&mut m, &mut page);
         let timed = |b: &&Map| !text(b.get("time")).is_empty() && !truthy(b.get("leg"));
         let blocks: Vec<Map> = page.iter().filter(timed).cloned().collect();
         m.set("blocks", Value::List(page.into_iter().map(Value::Map).collect()));
@@ -290,6 +331,43 @@ impl<'a> Run<'a> {
         }
         m.set("choice", chosen.map_or(Value::Null, |c| Value::String(id(c))));
         (m, blocks)
+    }
+
+    /// When a day splits, `tracks` names who each one is for, and each entry with a `for` gets
+    /// `track`, its place there. A block no edit moves is `fixed`: locked, or ending on another clock.
+    fn tracks(&self, day: &mut Map, page: &mut [Map]) {
+        let set = |b: &Map| {
+            let mut w = whom(b);
+            w.sort();
+            w
+        };
+        let mut sets: Vec<Vec<String>> = Vec::new();
+        for b in page.iter_mut().filter(|b| !text(b.get("time")).is_empty()) {
+            let w = set(b);
+            if !w.is_empty() && !sets.contains(&w) {
+                sets.push(w);
+            }
+            if truthy(b.get("locked")) || b.get("until_zone").is_some() {
+                b.set("fixed", Value::Bool(true));
+            }
+        }
+        if sets.len() < 2 {
+            return;
+        }
+        for b in page.iter_mut() {
+            if let Some(t) = sets.iter().position(|s| *s == set(b)) {
+                b.set("track", Value::Number(t as f64));
+            }
+        }
+        let people = list(self.keymap.root(self.content, "people"));
+        let name = |who: &String| {
+            let p = people.iter().find(|p| id(p) == *who);
+            p.and_then(|p| self.read(p, "person", "name"))
+                .map_or_else(|| who.clone(), |n| text(Some(n)))
+        };
+        let names =
+            sets.iter().map(|s| Value::String(s.iter().map(name).collect::<Vec<_>>().join(", ")));
+        day.set("tracks", Value::List(names.collect()));
     }
 
     /// A day's blocks in force, with the chosen option's and, when `edited`, what the person did
@@ -303,7 +381,10 @@ impl<'a> Run<'a> {
             for (n, b) in list(from).iter().enumerate() {
                 let mut b = self.block(b);
                 if !text(b.get("time")).is_empty() {
-                    b.set("event", Value::String(format!("{date}.{name}.{n}")));
+                    // The pack's own `id` survives a newer pack; a place in a list does not.
+                    let own = Some(text(b.get("id"))).filter(|i| !i.is_empty());
+                    let key = own.unwrap_or_else(|| format!("{name}.{n}"));
+                    b.set("event", Value::String(format!("{date}.{key}")));
                 }
                 if let Some(zone) = zone.filter(|_| b.get("zone").is_none()) {
                     b.set("zone", zone.clone());
@@ -525,16 +606,21 @@ impl<'a> Run<'a> {
         let away = self.world.located && fenced && !inside.contains(&at);
         let place = find(&at).unwrap_or(Value::Null);
         self.regions.extend(regions);
+        let found = text(self.world.store.get(&format!("hunt.{at}"))).parse().unwrap_or(0);
+        let (hunt, spot) = hunt(&place, found, inside);
+        self.regions.extend(spot);
+        self.set("hunt", hunt);
         self.set("area", area(&place));
         self.set("place", place);
         self.set("here", here);
         self.set("away", Value::Bool(away));
-        // The day's chart: the places its blocks name, in visit order, on plain paper.
+        // The day's chart from now on: the places its blocks name, in visit order, on plain paper.
         let blocks = self.scope.get("day").and_then(|d| d.get("blocks"));
         let stops: Vec<chart::Pin> = blocks
             .and_then(Value::as_list)
             .unwrap_or_default()
             .iter()
+            .filter(|b| text(b.get("state")) != "past")
             .filter_map(|b| {
                 let id = text(b.get("place"));
                 let raw = places?.get(&id)?;
@@ -1057,6 +1143,36 @@ places: {old: {at: {lat: 40.0, lon: 0.0}, legs: {new_wing: 25}}, new_wing: {at: 
     }
 
     #[test]
+    fn a_day_split_between_people_names_its_tracks_and_a_block_keeps_its_own_id() {
+        let content = r#"people: [{id: rita, name: Rita}, {id: tomas}]
+days:
+  - date: 2026-04-11
+    blocks:
+      - ["08:00", "Breakfast", {id: breakfast}]
+      - ["09:00", "Talk", {for: rita, until: "12:00", locked: true}]
+      - ["09:00", "Swim", {for: [tomas], duration: 1 h 15}]
+      - ["11:00", "Ride", {for: tomas, until: "12:00", until_zone: Europe/Paris}]
+      - ["13:00", "Lunch"]
+"#;
+        let mut w = world("2026-04-11T07:00", &[]);
+        w.holder = String::new();
+        let out = run("timeline", "", content, &w, "");
+        assert_eq!(out.at("day.tracks"), r#"["Rita", "tomas"]"#);
+        let day = out.scope.get("day").and_then(|d| d.get("blocks")).and_then(Value::as_list);
+        let read = |key: &str| {
+            let each = day.unwrap_or_default().iter().map(|b| show(b.get(key)));
+            each.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(read("track"), "nothing 0 1 1 nothing");
+        assert_eq!(read("fixed"), "nothing true nothing true nothing");
+        assert_eq!(read("lasts"), "60 180 75 60 60");
+        assert_eq!(out.at("next.event"), "\"2026-04-11.breakfast\"");
+        // Held by one of them, the day is theirs alone and does not split.
+        let rita = run("timeline", "", content, &world("2026-04-11T07:00", &[]), "");
+        assert_eq!(rita.at("day.tracks"), "nothing");
+    }
+
+    #[test]
     fn a_block_added_to_a_day_on_another_clock_reads_on_it() {
         let content = "days: [{date: 2026-10-03, zone: Asia/Tokyo, blocks: [[\"01:00\", Land]]}]";
         let mut w =
@@ -1373,6 +1489,10 @@ day: {blocks: [{place: azulejo}, {place: odd}, {place: half}, {place: cais}, {pl
         // Neither a place without coordinates nor one with half of them is a pin, and the place
         // visited twice is one pin and two stops.
         assert_eq!(out.at("chart.path").matches("\"x\"").count(), 3);
+        // A stop already over is off the chart: it is for what is left of the day.
+        let left = "day: {blocks: [{place: cais, state: past}, {place: azulejo}]}";
+        let out_left = run("places", keymap, content, &world("2026-04-11T10:00", &[]), left);
+        assert_eq!(out_left.each("chart.points", "name"), "Museum");
         // The device is inside cais, so that is `here`, and its own map comes out canonical.
         assert_eq!(
             out.at("here.plan"),
@@ -1411,6 +1531,52 @@ day: {blocks: [{place: azulejo}, {place: odd}, {place: half}, {place: cais}, {pl
         assert_eq!(out.each("area.route", "name"), "B A");
         assert_eq!(out.at("area.path").matches("\"x\"").count(), 2);
         assert_eq!(pair(area("bare").at("area"), area("indoors").at("area")), strs("null", "null"));
+    }
+
+    #[test]
+    fn a_hunt_shows_one_clue_and_watches_only_its_spot() {
+        let content = "places:
+  walls:
+    during:
+      points:
+        - {name: Bridge, clue: Cross the water, at: {lat: 1, lon: 2}}
+        - {name: Shop}
+        - {name: Gate, clue: Find the lady, at: {lat: 1, lon: 3, radius_m: 10}}
+        - {name: Well, clue: Look down}
+  plain: {points: [{name: Shop}]}
+";
+        let hunt = |found: &str, inside: &[&str], block: &str| {
+            let inside = inside.iter().map(|i| (*i).to_owned()).collect();
+            let w =
+                World { inside, ..world("2026-04-11T10:00", &[(&format!("hunt.{block}"), found)]) };
+            run("places", "", content, &w, &format!("block: {{place: {block}}}"))
+        };
+        let out = hunt("", &[], "walls");
+        assert_eq!(out.at("hunt.step") + " " + &out.at("hunt.of"), "1 3");
+        assert_eq!(
+            pair(out.at("hunt.clue"), out.at("hunt.there")),
+            strs("\"Cross the water\"", "false")
+        );
+        assert_eq!(pair(out.at("hunt.found"), out.at("hunt.done")), strs("[]", "false"));
+        assert_eq!((out.regions[0].id.as_str(), out.regions[0].radius_m), ("walls#1", 30.0));
+        // One found: the next clue, its own radius, and the device at its spot.
+        let out = hunt("1", &["walls#2"], "walls");
+        assert_eq!(
+            pair(out.at("hunt.clue"), out.at("hunt.there")),
+            strs("\"Find the lady\"", "true")
+        );
+        assert_eq!(out.each("hunt.found", "name"), "Bridge");
+        assert_eq!((out.regions[0].id.as_str(), out.regions[0].radius_m), ("walls#2", 10.0));
+        // A spot with no position is never reached; the last found ends the hunt.
+        assert_eq!(hunt("2", &["walls#3"], "walls").at("hunt.there"), "false");
+        let out = hunt("9", &[], "walls");
+        assert_eq!(pair(out.at("hunt.step"), out.at("hunt.done")), strs("3", "true"));
+        assert_eq!(
+            pair(out.at("hunt.clue"), out.each("hunt.found", "name")),
+            strs("null", "Bridge Gate Well")
+        );
+        assert!(out.regions.is_empty());
+        assert_eq!(hunt("", &[], "plain").at("hunt"), "null");
     }
 
     #[test]

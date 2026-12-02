@@ -63,7 +63,7 @@ pub(crate) fn base(name: &str) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::define::define;
-    use crate::engine::{Engine, Nav, World};
+    use crate::engine::{Engine, Nav, Outcome, World};
     use crate::pack::Pack;
     use crate::tree::{Node, Tree};
     use crate::value::{Map, text};
@@ -182,14 +182,14 @@ mod tests {
         (tree.screen, texts.collect())
     }
 
-    const TRIP: &str = r#"people: [{id: ana, name: Ana}, {id: leo, name: Leo, adult: false}]
+    const TRIP: &str = r#"people: [{id: ana, name: Ana}, {id: leo, name: Leo, adult: false, sprite: {rows: [".a", aa], colors: {a: '#FF9EC4'}}}]
 days:
   - date: 2026-04-11
     title: One
     blocks:
       - ["", "A note"]
       - ["10:00", "Park", {type: parking, place: lot}]
-      - ["11:00", "Museum", {type: visit, place: museum, guide: leo, until: "12:00", leave: 20}]
+      - ["11:00", "Museum", {type: visit, place: museum, guide: leo, until: "12:00", leave: 20, ticket: doc_1}]
       - ["13:00", "Drive", {type: driving, place: lot, duration: 40 min, tolls: none, until: "13:40", road: [{at: "13:10", name: Bridge, what: Toll}]}]
   - date: 2026-04-12
     title: Two
@@ -204,8 +204,12 @@ days:
     decision: {when: 2026-04-12, at: "20:00", question: Coast or hill?}
   - date: 2026-04-14
     title: Four
-    blocks: [["10:00", "Surf", {for: [ana, leo]}]]
+    blocks: [["10:00", "Surf", {for: [ana, leo], suggestion: Look up, place: walls}]]
 places:
+  walls:
+    name: Walls
+    at: {lat: 1, lon: 2, radius_m: 300}
+    points: [{name: Bridge, clue: Cross the water, for_kids: Wave, at: {lat: 1, lon: 2}}, {name: Gate, clue: Find the lady}]
   lot: {name: Lot, parking: {where: North side, price: "[to confirm]"}}
   museum:
     name: Museum
@@ -249,17 +253,20 @@ packing: {check: true, items: [Hat, Bottle]}
         at(node.unwrap(), "value").cloned().unwrap()
     }
 
+    /// The Day node of a screen.
+    fn day(tree: &Tree) -> &Node {
+        tree.nodes.iter().find(|n| n.kind == "Day").expect("a Day node")
+    }
+
     /// The hours the Day node draws, as `time text`.
     fn hours(tree: &Tree) -> Vec<String> {
-        let day = tree.nodes.iter().find(|n| n.kind == "Day").expect("a Day node");
-        let blocks = at(day, "blocks").and_then(Value::as_list).unwrap_or_default();
+        let blocks = at(day(tree), "blocks").and_then(Value::as_list).unwrap_or_default();
         blocks.iter().map(|b| format!("{} {}", text(b.get("time")), text(b.get("text")))).collect()
     }
 
     /// The `event` of the hour of the Day node that says `says`.
     fn hour(tree: &Tree, says: &str) -> Value {
-        let day = tree.nodes.iter().find(|n| n.kind == "Day").expect("a Day node");
-        let blocks = at(day, "blocks").and_then(Value::as_list).unwrap_or_default();
+        let blocks = at(day(tree), "blocks").and_then(Value::as_list).unwrap_or_default();
         let b = blocks.iter().find(|b| text(b.get("text")) == says);
         assert!(b.is_some(), "no hour says {says:?}");
         b.unwrap().get("event").cloned().unwrap()
@@ -303,6 +310,8 @@ packing: {check: true, items: [Hat, Bottle]}
         let (e, mut nav) = (trip(), Nav::default());
         let night = world("2026-04-11T21:30", "", &[]);
         let out = e.dispatch(&night, &mut nav, "adjust", Value::Null).unwrap();
+        // Tomorrow has no now line; today has one at the clock.
+        assert_eq!(show(at(day(&out.view.tree), "now")), "false");
         let dinner = hour(&out.view.tree, "Dinner");
         e.dispatch(&night, &mut nav, "pick", dinner.clone()).unwrap();
         let arg = Map(vec![("block".into(), dinner.clone()), ("by".into(), Value::Number(15.0))]);
@@ -320,6 +329,7 @@ packing: {check: true, items: [Hat, Bottle]}
         let early = world("2026-04-11T08:00", "", &[]);
         e.dispatch(&early, &mut nav, "agenda", Value::Null).unwrap();
         let out = e.dispatch(&early, &mut nav, "adjust", Value::Null).unwrap();
+        assert_eq!(show(at(day(&out.view.tree), "now")), r#""08:00""#);
         let park = hour(&out.view.tree, "Park");
         let arg = |edge: &str, by: f64| {
             let edge = Value::String(edge.into());
@@ -355,42 +365,52 @@ packing: {check: true, items: [Hat, Bottle]}
         assert_eq!(screen("2026-04-20T10:00", ""), "days");
         assert_eq!(screen("2026-04-11T09:00", ""), "morning");
         assert_eq!(screen("2026-04-11T10:30", ""), "moment");
-        assert_eq!(screen("2026-04-11T11:30", "leo"), "suggestion");
+        assert_eq!(screen("2026-04-11T11:30", "leo"), "kid");
         assert_eq!(screen("2026-04-11T12:30", ""), "agenda");
         assert_eq!(screen("2026-04-11T21:30", ""), "night");
         // A block whose `for` lists the holder is theirs too.
         assert_eq!(screen("2026-04-14T10:30", "ana"), "suggestion");
         // A relay stores who holds the phone when the host does not say.
-        assert_eq!(shown("2026-04-11T11:30", "", &[("holder", "leo")]).0, "suggestion");
+        assert_eq!(shown("2026-04-11T11:30", "", &[("holder", "ana")]).0, "moment");
+        assert_eq!(shown("2026-04-11T11:30", "", &[("holder", "leo")]).0, "kid");
     }
 
     #[test]
-    fn a_child_holds_the_phone_only_where_it_is_safe_or_for_the_time_given() {
-        let kid = |now, store: &[(&str, &str)]| shown(now, "leo", store);
-        // Seated in the car: the kid screen, with the places' points for kids and no way out.
-        let (screen, texts) = kid("2026-04-11T13:30", &[]);
+    fn a_child_holds_the_phone_anywhere_and_gives_it_back_through_a_parent() {
+        let kid = |now| shown(now, "leo", &[]);
+        // Seated in the car, at a parking lot, in a free hour: the kid screen, no way out.
+        for now in ["2026-04-11T13:30", "2026-04-11T10:30", "2026-04-11T12:30"] {
+            let (screen, texts) = kid(now);
+            assert_eq!(
+                (screen.as_str(), texts.last().map(String::as_str)),
+                ("kid", Some("Button Give the phone back")),
+                "{now}"
+            );
+        }
+        // A block meant for the child says what it has for them.
+        let (screen, texts) = kid("2026-04-14T10:30");
+        assert_eq!(screen, "kid");
+        assert!(texts.contains(&"Card Look up".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn a_child_s_sprite_tops_their_screen_and_a_child_with_none_shows_none() {
+        let leo = |e: &Engine, now| e.screen(&world(now, "leo", &[]), &mut Nav::default());
+        let sprite =
+            |t: &Tree| t.nodes.iter().find(|n| n.kind == "Sprite").map(|n| at(n, "rows").cloned());
+        let plain =
+            load(&TRIP.replace(", sprite: {rows: [\".a\", aa], colors: {a: '#FF9EC4'}}", ""));
+        assert_eq!(sprite(&leo(&plain, "2026-04-11T13:30").unwrap().tree), None);
+        let kid = leo(&trip(), "2026-04-11T13:30").unwrap().tree;
         assert_eq!(
-            (screen.as_str(), texts.last().map(String::as_str)),
-            ("kid", Some("Button Give the phone back"))
+            (kid.screen.as_str(), &said(&kid)[1..3]),
+            ("kid", &["Chip  Leo".into(), "Sprite  ".into()][..])
         );
-        // A parking lot, a free hour and no day at all are not safe.
-        assert_eq!(kid("2026-04-11T10:30", &[]).0, "complete");
-        assert_eq!(kid("2026-04-11T12:30", &[]).0, "complete");
-        assert_eq!(kid("2026-04-20T10:00", &[]).0, "complete");
-        // Extra time a parent gave holds until it runs out.
-        let given = [("holder_until", "2026-04-11T10:45")];
-        assert_eq!(kid("2026-04-11T10:30", &given).0, "kid");
-        assert_eq!(kid("2026-04-11T10:45", &given).0, "complete");
-        let (_, hand_back) = kid("2026-04-11T10:30", &[]);
-        assert_eq!(hand_back[2..], ["Button Give the phone back", "Button 15 more minutes"]);
-        // Whose turn it is, and why it stopped: never given time, or the time given ran out.
-        let tree = trip().screen(&world("2026-04-11T10:30", "leo", &[]), &mut Nav::default());
-        assert_eq!(said(&tree.unwrap().tree)[..2], ["Screen Leo ", "BigValue  Not safe here"]);
-        assert_eq!(kid("2026-04-11T10:45", &given).1[1], "BigValue Time is up");
+        assert_eq!(sprite(&kid), Some(Some(parse("[\".a\", aa]").unwrap())));
     }
 
     #[test]
-    fn the_handoff_offers_a_child_where_it_is_safe_and_a_parent_takes_it_back() {
+    fn the_handoff_offers_a_child_anywhere_and_a_parent_takes_it_back() {
         let e = trip();
         let offered = |now| {
             let mut nav = Nav::default();
@@ -398,7 +418,17 @@ packing: {check: true, items: [Hat, Bottle]}
                 e.dispatch(&world(now, "", &[("holder", "ana")]), &mut nav, "relay", Value::Null);
             out.unwrap().view.tree.nodes.len() - 1
         };
-        assert_eq!((offered("2026-04-11T13:30"), offered("2026-04-11T10:30")), (2, 1));
+        // Where it is not safe, one alert says so above the same chips; the adults decide.
+        assert_eq!((offered("2026-04-11T13:30"), offered("2026-04-11T10:30")), (2, 3));
+        let mut nav = Nav::default();
+        let w = world("2026-04-11T10:30", "", &[("holder", "ana")]);
+        let relay = e.dispatch(&w, &mut nav, "relay", Value::Null).unwrap().view.tree;
+        assert_eq!(
+            said(&relay)[1],
+            "Alert Not safe here A child can still hold the phone; the adults decide."
+        );
+        let out = e.dispatch(&w, &mut nav, "hold", Value::String("leo".into())).unwrap();
+        assert_eq!(out.view.tree.screen, "kid");
         // Handing over keeps who to hand back to.
         let mut nav = Nav::default();
         let w = world("2026-04-11T13:30", "", &[("holder", "ana")]);
@@ -408,15 +438,9 @@ packing: {check: true, items: [Hat, Bottle]}
         // The hand-back asks the host for a parent, and names what to run after.
         let w = world("2026-04-11T10:30", "", &[("holder", "leo"), ("returns_to", "ana")]);
         let mut nav = Nav::default();
-        let out = e.dispatch(&w, &mut nav, "more_time", Value::Null).unwrap();
+        let out = e.dispatch(&w, &mut nav, "give_back", Value::Null).unwrap();
         assert_eq!(out.commands[0].name, "device.unlock");
-        assert_eq!(out.commands[0].args.get("then"), Some(&Value::String("extend".into())));
-        let out = e.dispatch(&w, &mut nav, "extend", Value::Null).unwrap();
-        let until = Value::String("2026-04-11T10:45".into());
-        assert_eq!(
-            (out.store.get("holder_until"), out.view.tree.screen.as_str()),
-            (Some(&until), "kid")
-        );
+        assert_eq!(out.commands[0].args.get("then"), Some(&Value::String("returned".into())));
         let out = e.dispatch(&w, &mut Nav::default(), "returned", Value::Null).unwrap();
         assert_eq!((out.view.tree.screen.as_str(), out.view.tree.kid), ("moment", false));
     }
@@ -429,6 +453,62 @@ packing: {check: true, items: [Hat, Bottle]}
         let doc = carried(&sheet, "Pass");
         let one = e.dispatch(&w, &mut nav, "open", doc).unwrap().view.tree;
         assert_eq!(one.nodes.last().map(|n| text(at(n, "label"))), Some("Open the file".into()));
+    }
+
+    #[test]
+    fn the_papers_of_this_block_and_the_next_open_from_the_moment_in_one_tap() {
+        let e = trip();
+        let paper = |now: &str| {
+            let w = world(now, "ana", &[]);
+            let tree = e.screen(&w, &mut Nav::default()).unwrap().tree;
+            let row = tree.nodes.iter().find(|n| n.kind == "Row" && text(at(n, "text")) == "Pass");
+            let caption = row.map(|n| text(at(n, "caption")));
+            let sent = row.map(|n| {
+                let out =
+                    e.dispatch(&w, &mut Nav::default(), "paper", at(n, "value").cloned().unwrap());
+                let c = out.unwrap().commands.remove(0);
+                (c.name, text(c.args.get("file")))
+            });
+            (caption, sent)
+        };
+        let opens = Some(("document.open".to_owned(), "files/pass.pdf".to_owned()));
+        // During the visit it is this block's; at the lot before it, the next one's.
+        assert_eq!(paper("2026-04-11T11:30"), (Some("The ticket".into()), opens.clone()));
+        assert_eq!(paper("2026-04-11T10:30"), (Some("Next · 11:00".into()), opens.clone()));
+        // Before the day starts, the first block's.
+        assert_eq!(paper("2026-04-11T09:00").1, None);
+        let first =
+            load(&TRIP.replace(r#"["10:00", "Park", {"#, r#"["10:00", "Park", {ticket: doc_1, "#));
+        let w = world("2026-04-11T09:00", "ana", &[]);
+        let morning = first.screen(&w, &mut Nav::default()).unwrap().tree;
+        let lines = said(&morning);
+        assert_eq!(morning.screen, "morning");
+        assert!(lines.contains(&"Row  Pass".to_owned()), "{lines:?}");
+        // Once the block is over, nothing is left to show.
+        assert_eq!(paper("2026-04-11T12:30"), (None, None));
+    }
+
+    #[test]
+    fn a_block_tapped_in_the_day_or_as_next_is_tried_out_by_the_host() {
+        let e = trip();
+        let w = world("2026-04-11T10:30", "ana", &[]);
+        let sent = |out: Outcome| {
+            let c = &out.commands[0];
+            let arg = |k: &str| text(c.args.get(k));
+            format!("{} {} {} {}", c.name, arg("date"), arg("time"), arg("place"))
+        };
+        // The bar's next block, from the moment.
+        let next = e.dispatch(&w, &mut Nav::default(), "try", Value::Null).unwrap();
+        assert_eq!(sent(next), "clock.try 2026-04-11 11:00 museum");
+        // A block of the day, which leaves the agenda for what the rules pick.
+        let mut nav = Nav::default();
+        let agenda = e.dispatch(&w, &mut nav, "agenda", Value::Null).unwrap().view.tree;
+        let mut rows =
+            agenda.nodes.iter().filter(|n| n.kind == "Row" && n.on.iter().any(|(e, _)| e == "tap"));
+        let drive = rows.find(|n| text(at(n, "time")) == "13:00").unwrap();
+        let out = e.dispatch(&w, &mut nav, "try", at(drive, "value").cloned().unwrap()).unwrap();
+        assert_eq!(out.view.tree.screen, "moment");
+        assert_eq!(sent(out), "clock.try 2026-04-11 13:00 lot");
     }
 
     #[test]
@@ -525,15 +605,15 @@ places: {free: {name: Free, parking: {price: 0}}, open: {name: Open, parking: {w
     }
 
     #[test]
-    fn a_child_leaving_a_safe_place_ends_the_turn_while_the_device_knows_where_it_is() {
+    fn a_child_leaving_a_safe_place_keeps_the_phone() {
         let screen = |inside: &[&str], located| {
             let inside = inside.iter().map(|i| (*i).to_owned()).collect();
             let w = World { inside, located, ..world("2026-04-11T11:30", "leo", &[]) };
             trip().screen(&w, &mut Nav::default()).unwrap().tree.screen
         };
-        assert_eq!(screen(&[], false), "suggestion");
-        assert_eq!(screen(&["museum"], true), "suggestion");
-        assert_eq!(screen(&[], true), "complete");
+        assert_eq!(screen(&[], false), "kid");
+        assert_eq!(screen(&["museum"], true), "kid");
+        assert_eq!(screen(&[], true), "kid");
     }
 
     #[test]
@@ -644,7 +724,7 @@ jet_lag: [{date: 2026-04-11, steps: [{time: "12:45", text: Nap, do: bed}, {time:
         };
         assert_eq!(area(&gate.screen(&w, &mut Nav::default()).unwrap().tree), ["Gate"]);
         let leo = world("2026-04-11T11:30", "leo", &[]);
-        let kid = gate.dispatch(&leo, &mut Nav::default(), "go", Value::Null).unwrap().view.tree;
+        let kid = gate.screen(&leo, &mut Nav::default()).unwrap().tree;
         assert_eq!((kid.screen.as_str(), area(&kid)), ("kid", vec!["Gate".to_owned()]));
         let rows: Vec<_> = said(&kid).into_iter().filter(|l| l.starts_with("Row")).collect();
         assert_eq!(rows, ["Row  Hall"]);
@@ -668,7 +748,7 @@ jet_lag: [{date: 2026-04-11, steps: [{time: "12:45", text: Nap, do: bed}, {time:
         let names: Vec<_> = stops.iter().map(|s| text(s.get("name"))).collect();
         assert_eq!(
             (sent[0].name.as_str(), names),
-            ("map.route", ["Lot", "Museum", "Lot"].map(String::from).to_vec())
+            ("map.route", ["Museum", "Lot"].map(String::from).to_vec())
         );
     }
 
@@ -756,10 +836,16 @@ jet_lag: [{date: 2026-04-11, steps: [{time: "12:45", text: Nap, do: bed}, {time:
                 "Label Until somebody chooses, the day follows the recommended plan.",
                 "Card Early arrival",
                 "Card parking",
+                "Group ",
                 "Button See the other options",
                 "Button Keep this plan"
             ]
         );
+        // The option's blocks, so it is read whole before keeping it.
+        let tree = e.screen(&w, &mut Nav::default()).unwrap().tree;
+        let plan: Vec<String> =
+            tree.nodes[5].children.iter().map(|n| text(at(n, "text"))).collect();
+        assert_eq!(plan, ["Go"]);
         let mut nav = Nav::default();
         let kinds = |out: crate::engine::Outcome| -> Vec<String> {
             out.view.tree.nodes.iter().map(|n| n.kind.clone()).collect()
@@ -822,14 +908,15 @@ jet_lag: [{date: 2026-04-11, steps: [{time: "12:45", text: Nap, do: bed}, {time:
         let e = trip();
         let w = world("2026-04-11T11:30", "leo", &[]);
         let mut nav = Nav::default();
-        let texts = |out: crate::engine::Outcome| -> Vec<String> {
+        let texts = |tree: &Tree| -> Vec<String> {
             let text = |n: &Node| {
                 let prop = |k: &str| n.props.iter().find(|(p, _)| p == k).map(|(_, v)| v);
                 crate::value::text(prop("text").or_else(|| prop("label")))
             };
-            out.view.tree.nodes.iter().map(|n| format!("{} {}", n.kind, text(n))).collect()
+            tree.nodes.iter().map(|n| format!("{} {}", n.kind, text(n))).collect()
         };
-        let kid = texts(e.dispatch(&w, &mut nav, "go", Value::Null).unwrap());
+        // The guide lands on their own screen, with the script, and no stop on the way.
+        let kid = texts(&e.screen(&w, &mut nav).unwrap().tree);
         for line in [
             "Label You could be the guide",
             "Group ",
@@ -840,12 +927,43 @@ jet_lag: [{date: 2026-04-11, steps: [{time: "12:45", text: Nap, do: bed}, {time:
             assert!(kid.contains(&line.to_owned()), "{kid:?}");
         }
         assert!(!kid.contains(&"Card Very old".to_owned()), "{kid:?}");
-        let answered = texts(e.dispatch(&w, &mut nav, "answer", Value::Null).unwrap());
+        let answered = texts(&e.dispatch(&w, &mut nav, "answer", Value::Null).unwrap().view.tree);
         assert!(answered.contains(&"Card Very old".to_owned()), "{answered:?}");
         assert!(!answered.contains(&"Button Show the answer".to_owned()), "{answered:?}");
         // Seated in the car nobody guides: no script.
         let (_, car) = shown("2026-04-11T13:30", "leo", &[]);
         assert!(!car.contains(&"Label You could be the guide".to_owned()), "{car:?}");
+    }
+
+    #[test]
+    fn a_hunt_gives_one_clue_and_the_next_once_this_one_is_found() {
+        let (e, mut nav) = (trip(), Nav::default());
+        let at = |inside: &[&str], found: &str| World {
+            inside: inside.iter().map(|i| (*i).to_owned()).collect(),
+            located: true,
+            ..world("2026-04-14T10:30", "leo", &[("hunt.walls", found)])
+        };
+        let lines = |w: &World| said(&e.screen(w, &mut Nav::default()).unwrap().tree);
+        let first = lines(&at(&[], ""));
+        assert!(first.contains(&"Card Clue 1/2 Cross the water".to_owned()), "{first:?}");
+        // No map and no list of the place's points: they would give the answers away.
+        assert!(!first.iter().any(|l| l.starts_with("Map") || l.contains("Bridge")), "{first:?}");
+        let out = e.dispatch(&at(&[], ""), &mut nav, "vouch", Value::Null).unwrap();
+        assert_eq!(text(out.commands[0].args.get("then")), "found");
+        // At the spot the child says so; the step is stored for the place, across its blocks.
+        let there = lines(&at(&["walls#1"], ""));
+        assert!(there.contains(&"Card  You are there. Look around!".to_owned()), "{there:?}");
+        let out = e.dispatch(&at(&["walls#1"], ""), &mut nav, "found", Value::Null).unwrap();
+        assert_eq!(out.store, Map(vec![("hunt.walls".to_owned(), Value::Number(1.0))]));
+        let second = lines(&at(&[], "1"));
+        assert!(second.contains(&"Card Clue 2/2 Find the lady".to_owned()), "{second:?}");
+        assert!(!first.iter().any(|l| l.starts_with("Group")), "{first:?}");
+        // What was found shows, with what it holds for a child.
+        let found = format!("{:?}", e.screen(&at(&[], "1"), &mut nav).unwrap().tree);
+        assert!(found.contains("Bridge") && found.contains("Wave"), "{found}");
+        let done = lines(&at(&[], "2"));
+        assert!(done.contains(&"BigValue  Treasure found!".to_owned()), "{done:?}");
+        assert!(!done.iter().any(|l| l.starts_with("Card Clue")), "{done:?}");
     }
 
     #[test]
@@ -1032,7 +1150,7 @@ tareas:
             ("2026-04-11T01:00", "2026-04-10T18:00", "", "choose"),
             ("2026-04-11T15:30", "2026-04-11T08:30", "", "moment"),
             ("2026-04-11T21:30", "2026-04-11T14:30", "", "night"),
-            ("2026-04-11T16:30", "2026-04-11T09:30", "leo", "complete"),
+            ("2026-04-11T16:30", "2026-04-11T09:30", "leo", "kid"),
         ];
         for (now, bogota, holder, screen) in moments {
             let store: &[_] =

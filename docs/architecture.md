@@ -186,14 +186,15 @@ Map card full screen. For a calendar sync the engine says what the events are
 and what changed against what the host wrote before; the host writes only its own rows. See
 [decision 0021](decisions/0021-calendar.md). For alarms the engine lists what is still to ring and
 the host sets it with the phone's alarm service, so it rings with the app closed
-([decision 0033](decisions/0033-the-trip-around-the-days.md)). For the trip sent to another phone
+([decision 0033](decisions/0033-the-trip-around-the-days.md)); the tickets the same way, shown on
+the lock screen while due ([decision 0042](decisions/0042-the-ticket-outside-the-app.md)). For the trip sent to another phone
 the engine writes the file and says what of one sent is newer; the host stamps each fact it keeps
 and hands the file to whatever app sends it ([decision 0034](decisions/0034-the-trip-phone-to-phone.md)).
 
 Some choices belong to the host and not to any pack: how big the text is drawn, which scales every
 type step over the theme; which of the phone's map apps `map.open` and `map.route` are sent to;
 which maps are kept offline; and, for trying a moment out, a clock set by hand and a pretend place,
-flagged on every screen while on ([decision 0030](decisions/0030-trying-a-moment-and-the-day-as-a-route.md)). They live in
+flagged on every screen while on, with a way back to now ([decision 0030](decisions/0030-trying-a-moment-and-the-day-as-a-route.md)); a tap on a block sets both ([decision 0038](decisions/0038-a-moment-tried-out-by-tapping-it.md)). They live in
 the shell preferences, so they hold whatever pack is open.
 
 ## The assistant
@@ -205,7 +206,9 @@ the host sends the question with the facts the pack chose and nothing else; the 
 host's, the pack's words go under them as data, and a phone without a model sees `can.assistant`
 false and is offered no box. The questions marked `shortcut` are published to the launcher and the
 system assistant, so one of them opens the app already at its answer. Nothing asked leaves the
-device. See [decision 0027](decisions/0027-the-assistant.md).
+device, except on a phone with no model whose person picked Claude or OpenAI in Settings and gave a
+key; a question then may search the web near the neighbourhood and city. A change asked in words is only proposed: the host checks it with `would` and keeps it on a
+yes. See decisions [0027](decisions/0027-the-assistant.md), [0041](decisions/0041-an-assistant-online.md) and [0043](decisions/0043-a-question-searched-on-the-web.md).
 
 ## Offline first
 

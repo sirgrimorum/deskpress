@@ -28,11 +28,10 @@ ui:
   whose_phone: Whose phone is it?
   for_you: For you
   go: Go
-  time_up: Time is up
   not_safe: Not safe here
+  adults_decide: A child can still hold the phone; the adults decide.
   give_back: Give the phone back
   to_confirm: to confirm
-  more_time: 15 more minutes
   documents: Documents
   open_file: Open the file
   call: Call
@@ -64,11 +63,18 @@ ui:
   question: A question
   show_answer: Show the answer
   challenge: Challenge
+  clue: Clue
+  you_are_there: You are there. Look around!
+  found_it: Found it
+  adult_found: An adult says we found it
+  hunt_done: Treasure found!
+  found_so_far: Found
   star: "★"
   set_off_now: Set off now
   set_off_at: Set off at
   rearrange: Move the day about
-  pick_block: Drag an hour by its handle, or pick it to drag its edges.
+  pick_block: Drag a block by its handle, or pick it to drag its edges.
+  fixed_block: Fixed time
   move_block: Move
   earlier: 15 minutes earlier
   later: 15 minutes later
@@ -83,7 +89,13 @@ ui:
   ask: Ask about the trip
   ask_anything: Ask in your own words
   ask_it: Ask
-  from_the_phone: The phone's assistant, not the trip's book
+  from_the_phone: The assistant, not the trip's book
+  thinking: Thinking…
+  no_answer: No answer came. Try again.
+  ask_change: Ask for a change
+  propose: Propose it
+  do_it: Do it
+  no_change: No change here does that
   body_clock: Body clock
   bed_clash: The plan runs past bed time
   tasks: To do
@@ -115,14 +127,12 @@ modules:
 
 derive:
   kid: holder and holder.adult == false
-  # Where a child may hold the phone: seated on the way, or in a place marked safe where the
-  # device is, at the table or at the lodging too. Leaving the place's region ends it.
+  # Where a child is fine holding the phone: seated on the way, or in a place marked safe where
+  # the device is, at the table or at the lodging too. Elsewhere the relay says so; adults decide.
   safe: >-
     here.safe
     or block.type == 'train' or block.type == 'driving' or block.type == 'flight'
     or (not away and (place.safe or block.type == 'meal' or block.type == 'lodging'))
-  # The extra time a parent gave at the handoff, until it runs out.
-  extended: now.stamp < store.holder_until
   # The current block names the person holding the phone.
   guiding: block and holder and block.guide == holder.id
   mine: guiding or (block and holder and holder.id in block.for)
@@ -172,10 +182,9 @@ questions:
 
 # First true when wins. A pack's own rules are tried before these.
 rules:
-  - {when: kid and not safe and not extended, screen: complete}
   - {when: decision.due and not decision.answered and not kid, screen: choose}
   - {when: not day, screen: days}
-  - {when: mine, screen: suggestion}
+  - {when: mine and not kid, screen: suggestion}
   - {when: kid, screen: kid}
   - {when: night, screen: night}
   - {when: not day.started, screen: morning}
@@ -196,8 +205,11 @@ screens:
       park: [{do: location.get, with: {then: "'parked'"}}]
       parked: [{store: car, value: $arg}, {store: log.parked, value: now.stamp}, {store: log.spot, value: "null"}]
       calendar: [{do: calendar.sync, with: {scope: block.event}}]
+      paper: [{do: document.open, with: {file: $arg.file, title: $arg.title}}]
+      # The next block tried out: the clock and the place move to it, until "Back to now".
+      try: [{do: clock.try, with: {date: day.date, time: next.time, place: next.place}}]
     layout:
-      - Screen: {title: day.title, today: ui.today, on_today: agenda, foot_label: next and ui.next, foot_time: next.time, foot: next.text or ui.nothing_more}
+      - Screen: {title: day.title, today: ui.today, on_today: agenda, foot_label: next and ui.next, foot_time: next.time, foot: next.text or ui.nothing_more, on_foot: try}
       - Alert: {each: alerts, if: "item.severity == 'critical'", severity: item.severity, title: item.title, text: item.action or item.detail}
       - Alert: {if: next.leaving, title: ui.set_off_now, text: next.text}
       - Label: {if: next.leave_at and not next.leaving, text: "{ui.set_off_at} {next.leave_at}"}
@@ -205,6 +217,9 @@ screens:
       - Label: {if: jet_lag.now, text: "{ui.body_clock} · {jet_lag.now.text}"}
       - Chip: {if: "not empty(people)", text: holder.name or ui.whose_phone, on_tap: relay}
       - BigValue: {text: hero, caption: block.text}
+      # The papers of this block's booking, then the next one's: the file in one tap.
+      - Row: {each: documents, if: "item.ticket and item.ticket == (block.ticket or place.during.ticket)", text: item.title, caption: ui.ticket, value: item, on_tap: paper}
+      - Row: {each: documents, if: "item.ticket and item.ticket == next.ticket and item.ticket != (block.ticket or place.during.ticket)", text: item.title, caption: "{ui.next} · {next.time}", value: item, on_tap: paper}
       - Label: {if: weather.summary, text: weather.summary}
       - Label: {if: block.road, text: ui.on_the_way}
       - Row: {each: block.road, text: item.name, caption: item.what, time: item.at}
@@ -212,7 +227,7 @@ screens:
       - Card: {if: "block.type == 'parking'", title: ui.where, text: place.parking.where}
       - Auto: {if: "block.type == 'parking'", value: place.parking, skip: [price, where]}
       - Auto: {value: place.during, skip: [type, ticket, points]}
-      - Auto: {value: block, skip: [time, text, type, place, until, locked, leave, road, guide, for, duration, boarding, check_in, ticket, state, event, zone, until_zone, lasts]}
+      - Auto: {value: block, skip: [time, text, type, place, until, locked, leave, road, guide, for, duration, boarding, check_in, ticket, state, event, zone, until_zone, lasts, id, fixed, track]}
       - Alert: {each: alerts, if: "item.severity == 'high'", severity: item.severity, title: item.title, text: item.action or item.detail}
       - Button: {if: points, label: ui.points, on_tap: points}
       - Button: {if: block.ticket or place.during.ticket, label: ui.ticket, on_tap: ticket}
@@ -230,6 +245,7 @@ screens:
       agenda: [{open: agenda}]
       relay: [{open: relay}]
       tasks: [{open: tasks}]
+      paper: [{do: document.open, with: {file: $arg.file, title: $arg.title}}]
     layout:
       - Screen: {title: day.title, today: ui.today, on_today: agenda}
       - Alert: {each: alerts, if: "item.severity == 'critical'", severity: item.severity, title: item.title, text: item.action or item.detail}
@@ -237,6 +253,7 @@ screens:
       - Alert: {if: next.leaving, title: ui.set_off_now, text: next.text}
       - Label: {if: next.leave_at and not next.leaving, text: "{ui.set_off_at} {next.leave_at}"}
       - BigValue: {if: next, text: next.time, caption: next.text}
+      - Row: {each: documents, if: "item.ticket and item.ticket == next.ticket", text: item.title, caption: ui.ticket, value: item, on_tap: paper}
       - Label: {if: weather.high, text: "{weather.summary}, {weather.low} {ui.to} {weather.high}"}
       - Alert: {each: jet_lag.steps, if: "item.clash and item.state != 'past'", title: ui.bed_clash, text: "{item.time} · {item.clash}"}
       - Group:
@@ -244,7 +261,7 @@ screens:
           title: ui.body_clock
           layout:
             - Row: {each: jet_lag.steps, if: "item.state != 'past'", time: item.time, text: item.text, state: item.state}
-      - Auto: {value: day, skip: [date, title, blocks, fixed, options, choice, started, decision, zone, travel, time, who]}
+      - Auto: {value: day, skip: [date, title, blocks, fixed, options, choice, started, decision, zone, travel, time, who, tracks]}
       - Alert: {each: alerts, if: "item.severity == 'high'", severity: item.severity, title: item.title, text: item.action or item.detail}
       - Button: {label: ui.see_day, on_tap: agenda}
       - Button: {if: tasks.open, label: "{ui.tasks} · {tasks.open}", on_tap: tasks}
@@ -263,7 +280,7 @@ screens:
           title: ui.body_clock
           layout:
             - Row: {each: jet_lag.steps, if: "item.state != 'past'", time: item.time, text: item.text, state: item.state}
-      - Auto: {value: tomorrow, skip: [date, title, blocks, fixed, options, choice, first, decision, zone, travel, who]}
+      - Auto: {value: tomorrow, skip: [date, title, blocks, fixed, options, choice, first, decision, zone, travel, who, tracks]}
       - Button: {if: tomorrow, label: ui.rearrange, on_tap: adjust}
 
   # The whole day at a glance, each block with its state. The way out of every screen.
@@ -284,13 +301,15 @@ screens:
       ask: [{open: ask}]
       tasks: [{open: tasks}]
       log: [{open: log}]
+      # A block tried out: the clock and the place move to it, until "Back to now".
+      try: [{do: clock.try, with: {date: day.date, time: $arg.time, place: $arg.place}}, home]
     layout:
       - Screen: {title: day.title, back: ui.back, on_back: back}
       - Alert: {each: alerts, if: "item.severity == 'critical'", severity: item.severity, title: item.title, text: item.action or item.detail}
       - Chip: {if: "not empty(people)", text: holder.name or ui.whose_phone, on_tap: relay}
       - Label: {if: weather.high, text: "{weather.summary}, {weather.low} {ui.to} {weather.high}"}
       - Label: {if: weather.failed, text: "{ui.weather_failed} {weather.failed}"}
-      - Row: {each: day.blocks, text: item.text, time: item.time, caption: item.duration, state: item.state}
+      - Row: {each: day.blocks, text: item.text, time: item.time, caption: item.duration, state: item.state, value: item, on_tap: try}
       - Row: {each: alerts, if: "item.severity == 'medium'", text: item.title, caption: item.action, state: "'note'"}
       - Alert: {each: jet_lag.steps, if: "item.clash and item.state != 'past'", title: ui.bed_clash, text: "{item.time} · {item.clash}"}
       - Group:
@@ -329,21 +348,29 @@ screens:
   # has a model of its own the person may ask in their words: it is given the day and nothing
   # else, and what it says is shown as its own, never beside a fact from the book.
   ask:
-    state: {open: "", typed: "", reply: ""}
+    state: {open: "", typed: "", reply: null, waiting: false}
     actions:
       back: [back]
       show: [{set: open, to: $arg}]
       close: [{set: open, to: "''"}]
       type: [{set: typed, to: $arg}]
-      say: [{set: reply, to: "''"}, {do: assistant.ask, with: {question: typed, facts: day, then: "'answered'"}}]
-      answered: [{set: reply, to: $arg}]
+      say:
+        - {set: reply, to: "null"}
+        - {set: waiting, to: "true"}
+        - {do: assistant.ask, with: {question: typed, facts: day, near: place.name or here.name, then: "'answered'"}}
+      answered: [{set: reply, to: $arg}, {set: waiting, to: "false"}]
+      page: [{do: link.open, with: {url: $arg}}]
     layout:
       - Screen: {title: ui.ask, back: ui.back, on_back: back}
-      - Row: {each: questions, text: item.ask, value: item.id, on_tap: show}
-      - Dialog: {each: questions, if: item.id == open, title: item.ask, text: item.answer, close: ui.close, on_close: close}
+      # The question in words first, above the keyboard; the pack's own menu under it.
       - Field: {if: can.assistant, label: ui.ask_anything, value: typed, on_change: type}
       - Button: {if: can.assistant and typed, label: ui.ask_it, on_tap: say}
-      - Card: {if: reply, title: ui.from_the_phone, text: reply}
+      - Label: {if: waiting, text: ui.thinking}
+      - Card: {if: reply.says, title: ui.from_the_phone, text: reply.says}
+      - Label: {if: reply and not reply.says, text: ui.no_answer}
+      - Row: {each: reply.sources, text: item.title or item.url, value: item.url, on_tap: page}
+      - Row: {each: questions, text: item.ask, value: item.id, on_tap: show}
+      - Dialog: {each: questions, if: item.id == open, title: item.ask, text: item.answer, close: ui.close, on_close: close}
 
   # What somebody at a counter asks for: a group per person with their documents, then the ones
   # that are nobody's in particular. Adults only: the documents module hands a child none.
@@ -469,24 +496,42 @@ screens:
       - Auto: {value: params.value}
       - Row: {each: params.rows, text: item.name or item.title, caption: item.what or item.action}
 
-  # The day like an agenda: drag an hour by its handle, or a picked one by its edges; the rest makes
-  # room or closes up. `next` opens it on tomorrow, from the night screen.
+  # The day as a calendar: drag a block by its handle, or a picked one by its edges; the rest of its
+  # track makes room or closes up. `next` opens it on tomorrow, from the night screen.
+  # The assistant may propose one of these actions in words: the host checks it would store
+  # something, and nothing is kept until the person taps "Do it".
   adjust:
-    state: {picked: null}
+    state: {picked: null, typed: "", proposal: null, waiting: false}
     actions:
       back: [back]
       pick: [{set: picked, to: $arg}]
       move: [{do: timeline.move, with: {block: $arg.block, by: $arg.by}}]
       resize: [{do: timeline.resize, with: {block: $arg.block, edge: $arg.edge, by: $arg.by}}]
-      drop: [{do: timeline.drop, with: {block: picked}}, {set: picked, to: "null"}]
-      restore: [{do: timeline.restore, with: {block: picked}}]
+      drop: [{do: timeline.drop, with: {block: "$arg.block or picked"}}, {set: picked, to: "null"}]
+      restore: [{do: timeline.restore, with: {block: "$arg.block or picked"}}]
       add: [{open: add, with: {date: "(params.next and tomorrow.date) or day.date"}}]
+      insert: [{do: timeline.add, with: {date: $arg.date, time: $arg.time, text: $arg.text}}]
+      type: [{set: typed, to: $arg}]
+      propose:
+        - {set: proposal, to: "null"}
+        - {set: waiting, to: "true"}
+        - do: assistant.change
+          with:
+            request: typed
+            facts: "(params.next and tomorrow) or day"
+            actions: "'move {block, by: minutes, negative is earlier}; resize {block, edge: start or end, by: minutes}; drop {block}; restore {block}; insert {date, time: HH:MM, text}'"
+            then: "'proposed'"
+      proposed: [{set: proposal, to: $arg}, {set: waiting, to: "false"}]
+      accept: [{do: assistant.apply}, {set: proposal, to: "null"}, {set: typed, to: "''"}]
     layout:
       - Screen: {title: ui.rearrange, back: ui.back, on_back: back}
       - Label: {if: not picked, text: ui.pick_block}
       - Day:
           blocks: "(params.next and tomorrow.blocks) or day.blocks"
+          tracks: "(params.next and tomorrow.tracks) or (not params.next and day.tracks)"
+          now: "not params.next and day.time"
           picked: picked
+          fixed: ui.fixed_block
           move: ui.move_block
           earlier: ui.earlier
           later: ui.later
@@ -501,6 +546,14 @@ screens:
             - Button: {label: ui.remove_block, on_tap: drop}
             - Button: {label: ui.restore_block, on_tap: restore}
       - Button: {label: ui.add_block, on_tap: add}
+      # The answer above the field, which the keyboard keeps in view.
+      - Label: {if: waiting, text: ui.thinking}
+      - Card: {if: proposal.says, title: ui.from_the_phone, text: proposal.says}
+      - Label: {if: proposal and not proposal.says, text: ui.no_answer}
+      - Label: {if: proposal.says and not proposal.fits, text: ui.no_change}
+      - Button: {if: proposal.fits, label: ui.do_it, on_tap: accept}
+      - Field: {if: can.assistant, label: ui.ask_change, value: typed, on_change: type}
+      - Button: {if: can.assistant and typed, label: ui.propose, on_tap: propose}
 
   # A block of your own on a day. It joins the day in time order and then moves, stretches and drops
   # like any block the pack wrote.
@@ -519,10 +572,10 @@ screens:
       - Field: {label: ui.what_is_it, value: what, on_change: set_what}
       - Button: {if: time and what, label: ui.save_block, on_tap: keep}
 
-  # What the current block proposes to the person holding the phone.
+  # What the current block proposes to the adult holding the phone; a child gets it on `kid`.
   suggestion:
     actions:
-      go: [{open: kid, if: kid}, {open: moment, if: not kid}]
+      go: [{open: moment}]
     layout:
       - Screen: {title: day.title}
       - Chip: {text: holder.name}
@@ -534,19 +587,24 @@ screens:
   # A child holding the phone: where they are, what to look for there, and what comes next.
   # Nothing private: no tickets, alerts, days or handoff. Giving it back takes a parent. When
   # the block names them its guide, the place's guide script: facts to tell, a question with its
-  # answer behind a tap, and a challenge.
+  # answer behind a tap, and a challenge. At a hunt, one clue at a time and no map or list to
+  # spoil it: the next once the phone is at the spot, or an adult unlocks to say so.
   kid:
     state: {answer: false}
     actions:
       give_back: [{do: device.unlock, with: {then: "'returned'"}}]
-      returned: [{store: holder, value: store.returns_to}, {store: holder_until, value: "null"}, home]
+      returned: [{store: holder, value: store.returns_to}, home]
       answer: [{set: answer, to: "true"}]
+      found: [{store: "hunt.{place.id}", value: hunt.step}]
+      vouch: [{do: device.unlock, with: {then: "'found'"}}]
       ask: [{open: ask}]
     layout:
       - Screen: {title: place.name or day.title, foot_label: next and ui.next, foot_time: next.time, foot: next.text or ui.nothing_more}
       - Chip: {text: holder.name}
+      - Sprite: {if: holder.sprite, rows: holder.sprite.rows, colors: holder.sprite.colors}
       - Label: {if: guiding, text: ui.guide}
       - BigValue: {text: block.time, caption: block.text}
+      - Card: {if: block.suggestion, title: ui.for_you, text: block.suggestion}
       - Group:
           if: guiding and place.guide.facts
           title: ui.tell
@@ -556,24 +614,19 @@ screens:
       - Button: {if: guiding and place.guide.answer and not answer, label: ui.show_answer, on_tap: answer}
       - Card: {if: guiding and answer, text: place.guide.answer}
       - Card: {if: guiding and place.guide.challenge, title: ui.challenge, text: place.guide.challenge}
-      - Map: {if: area, points: area.points, path: area.path, span: area.span_m, open: ui.lead, pick: ui.pick_next, follow: ui.follow_me, unplaced: ui.no_position}
-      - Row: {each: points, if: item.for_kids, text: item.name, caption: item.for_kids}
+      - Card: {if: hunt and not hunt.done, title: "{ui.clue} {hunt.step}/{hunt.of}", text: hunt.clue}
+      - Card: {if: hunt.there, text: ui.you_are_there}
+      - Button: {if: hunt.there, label: ui.found_it, on_tap: found}
+      - Button: {if: hunt and not hunt.done and not hunt.there, label: ui.adult_found, on_tap: vouch}
+      - BigValue: {if: hunt.done, text: ui.hunt_done}
+      - Group:
+          title: ui.found_so_far
+          layout:
+            - Row: {each: hunt.found, text: item.name, caption: item.for_kids}
+      - Map: {if: area and not hunt, points: area.points, path: area.path, span: area.span_m, open: ui.lead, pick: ui.pick_next, follow: ui.follow_me, unplaced: ui.no_position}
+      - Row: {each: points, if: item.for_kids and not item.clue, text: item.name, caption: item.for_kids}
       - Button: {if: questions, label: ui.ask, on_tap: ask}
       - Button: {label: ui.give_back, on_tap: give_back}
-
-  # One thing and no way out: a child holds the phone where it is not safe. The host sounds it,
-  # and a parent unlocks it back, or gives fifteen minutes more.
-  complete:
-    actions:
-      give_back: [{do: device.unlock, with: {then: "'returned'"}}]
-      more_time: [{do: device.unlock, with: {then: "'extend'"}}]
-      returned: [{store: holder, value: store.returns_to}, {store: holder_until, value: "null"}, home]
-      extend: [{store: holder_until, value: "later(now.stamp, 15)"}]
-    layout:
-      - Screen: {title: holder.name, alarm: true}
-      - BigValue: {text: (store.holder_until and ui.time_up) or ui.not_safe, caption: ui.give_back}
-      - Button: {label: ui.give_back, on_tap: give_back}
-      - Button: {label: ui.more_time, on_tap: more_time}
 
   # A day with options, asked from its decision's `when` at `at`: the recommended plan first,
   # the others behind a button. Confirming stores the choice and writes the day to the calendar.
@@ -596,22 +649,27 @@ screens:
       - Card: {each: decision.options, if: "item.id == (picked.id or decision.choice)", title: ui.cost, text: item.cost}
       - Card: {each: decision.options, if: "item.id == (picked.id or decision.choice)", title: ui.consequence, text: item.consequence}
       - Auto: {each: decision.options, if: "item.id == (picked.id or decision.choice)", value: item, skip: [id, name, why, cost, consequence, blocks, recommended, requires]}
+      - Group:
+          each: decision.options
+          if: "item.id == (picked.id or decision.choice)"
+          layout:
+            - Row: {each: group.blocks, time: "at(item, 0)", text: "at(item, 1)"}
       - Button: {if: not others, label: ui.other_options, on_tap: others}
       - Segmented: {if: others, items: decision.options, value: picked, on_tap: pick}
       - Button: {label: ui.keep, on_tap: confirm}
 
-  # Who holds the phone. The choice is stored, and the rules decide again. A child is offered
-  # only where it is safe, and the adult handing over is kept to hand back to.
+  # Who holds the phone. The choice is stored, and the rules decide again. Where it is not safe
+  # that is said, and the adults decide. The adult handing over is kept to hand back to.
   relay:
     actions:
       hold:
         - {store: returns_to, value: holder.id, if: holder.adult != false}
         - {store: holder, value: $arg}
-        - {store: holder_until, value: "null"}
         - home
       back: [back]
     layout:
       - Screen: {title: ui.whose_phone, back: ui.back, on_back: back}
+      - Alert: {if: not safe, title: ui.not_safe, text: ui.adults_decide}
       # A star marks the one the current block suggests as its guide.
-      - Chip: {each: people, if: (item.adult != false or safe) and block.guide == item.id, text: "{ui.star} {item.name}", value: item.id, on_tap: hold}
-      - Chip: {each: people, if: (item.adult != false or safe) and block.guide != item.id, text: item.name, value: item.id, on_tap: hold}
+      - Chip: {each: people, if: block.guide == item.id, text: "{ui.star} {item.name}", value: item.id, on_tap: hold}
+      - Chip: {each: people, if: block.guide != item.id, text: item.name, value: item.id, on_tap: hold}

@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -85,10 +86,12 @@ class PackViewModelTest {
                     state: {typed: "", reply: ""}
                     actions:
                       show: [{set: typed, to: ${'$'}arg}]
-                      say: [{do: assistant.ask, with: {question: typed, facts: questions, then: "'said'"}}]
+                      say: [{do: assistant.ask, with: {question: typed, facts: questions, near: "'the old town'", then: "'said'"}}]
                       said: [{set: reply, to: ${'$'}arg}]
+                      page: [{do: link.open, with: {url: ${'$'}arg}}]
                     layout:
-                      - Label: {text: "{typed}|{reply}|{can.assistant}"}
+                      - Label: {text: "{typed}|{reply.says}|{can.assistant}"}
+                      - Row: {each: reply.sources, text: item.title, value: item.url, on_tap: page}
                 rules:
                   - {screen: home}
                 """.trimIndent() + "\n",
@@ -152,7 +155,7 @@ class PackViewModelTest {
         assertEquals("relay", model.screen)
         model.act("hold", Value.Text("tomas"))
         runCurrent()
-        assertEquals("suggestion", model.screen)
+        assertEquals("kid", model.screen)
     }
 
     @Test
@@ -166,29 +169,28 @@ class PackViewModelTest {
         runCurrent()
         val again = model({ example }, "2026-04-11T11:30", facts)
         runCurrent()
-        assertEquals("suggestion", again.screen)
+        assertEquals("kid", again.screen)
     }
 
     @Test
     fun unlockedRunsThenAndRefusedDoesNot() = runTest {
-        // At 10:40 tomas holds the phone where it is not safe -> screen is complete.
+        // At 10:40 tomas holds the phone, so the kid screen; giving it back takes a parent.
         val facts = Facts(File(temp.root, "facts"))
         facts.write("one-day", "holder: tomas\nreturns_to: rita\n")
         val model = model({ example }, "2026-04-11T10:40", facts)
         runCurrent()
-        assertEquals("complete", model.screen)
+        assertEquals("kid", model.screen)
 
-        // Refused unlock: act("more_time") requests unlock, unlock fails, screen stays complete.
         model.unlock = { done -> done(false) }
-        model.act("more_time", Value.Null)
-        runCurrent()
-        assertEquals("complete", model.screen)
-
-        // Successful unlock: act("more_time") requests unlock, unlock succeeds, runs "extend" -> screen becomes kid.
-        model.unlock = { done -> done(true) }
-        model.act("more_time", Value.Null)
+        model.act("give_back", Value.Null)
         runCurrent()
         assertEquals("kid", model.screen)
+
+        // Unlocked, it runs "returned": the phone is rita's again.
+        model.unlock = { done -> done(true) }
+        model.act("give_back", Value.Null)
+        runCurrent()
+        assertNotEquals("kid", model.screen)
     }
 
     @Test
@@ -237,32 +239,47 @@ class PackViewModelTest {
     }
 
     @Test
-    fun aChildOutOfTheSafePlaceIsCalledBackOnceTheDeviceKnowsWhereItIs() = runTest {
+    fun aPositionIsFollowedAndLetGo() = runTest {
         val facts = Facts(File(temp.root, "facts"))
-        facts.write("one-day", "holder: tomas\nreturns_to: rita\n")
+        facts.write("one-day", "holder: rita\n")
         val model = model({ example }, "2026-04-11T11:30", facts)
         runCurrent()
-        assertEquals("suggestion", model.screen)
         model.moved(38.0, -9.0)
         runCurrent()
-        assertEquals("complete", model.screen)
         assertEquals(38.0 to -9.0, model.position.value)
-        // A pin let go: nowhere known, so not away either.
+        // A pin let go: nowhere known.
         model.unpinned()
         runCurrent()
-        assertEquals("suggestion", model.screen)
         assertEquals(null, model.position.value)
-        model.moved(38.0, -9.0)
-        runCurrent()
-        assertEquals("complete", model.screen)
         model.moved(38.7248, -9.1139)
         runCurrent()
-        assertEquals("suggestion", model.screen)
+        assertEquals(38.7248 to -9.1139, model.position.value)
         // Moving inside the same regions asks nothing again.
         val before = model.state.value
         model.moved(38.7249, -9.1139)
         runCurrent()
         assertSame(before, model.state.value)
+        // A rough fix far away moves the dot, not the regions.
+        model.moved(38.0, -9.0, 500.0)
+        runCurrent()
+        assertEquals(38.0 to -9.0, model.position.value)
+        assertSame(before, model.state.value)
+    }
+
+    @Test
+    fun aHuntsNextSpotIsCheckedWithNoNewFix() = runTest {
+        val facts = Facts(File(temp.root, "facts"))
+        facts.write("one-day", "holder: tomas\n")
+        val model = model({ example }, "2026-04-11T11:30", facts)
+        runCurrent()
+        val there = { (model.state.value as PackState.Showing).view.tree.nodes.any { it.on["tap"] == "found" } }
+        // At the church, the second spot: the first clue is not there.
+        model.moved(38.7247, -9.1137)
+        runCurrent()
+        assertEquals(false, there())
+        model.act("found", Value.Null)
+        runCurrent()
+        assertEquals(true, there())
     }
 
     @Test
@@ -318,6 +335,28 @@ class PackViewModelTest {
     }
 
     @Test
+    fun aBlockTriedOutGoesToTheHostWithItsMomentAndPlace() = runTest {
+        val model = PackViewModel({ example }, { LocalDateTime.parse("2026-04-11T10:40") }, backgroundScope, StandardTestDispatcher(testScheduler))
+        val tried = mutableListOf<String>()
+        model.pretend = { at, place -> tried += "$at $place" }
+        runCurrent()
+        // The next block, from the bar at the bottom.
+        model.act("try", Value.Null)
+        runCurrent()
+        model.act("agenda", Value.Null)
+        runCurrent()
+        val rows = (model.state.value as PackState.Showing).view.tree.nodes.filter { it.kind == "Row" && it.on["tap"] == "try" }
+        // A note with no time has no moment to try; a walk has no place. Each tap leaves the agenda.
+        for (row in listOf(rows[0], rows[1], rows.last())) {
+            model.act("agenda", Value.Null)
+            model.act("try", row.props["value"] ?: Value.Null)
+            runCurrent()
+        }
+        assertEquals("moment", model.screen)
+        assertEquals(listOf("2026-04-11T11:15 azulejo", "2026-04-11T10:30 ", "2026-04-11T18:40 cais_do_sodre"), tried)
+    }
+
+    @Test
     fun whatIsStillToRingGoesToTheHostOnLoadAndWhenAFactIsKept() = runTest {
         val model = model({ example }, "2026-04-11T08:00")
         val handed = mutableListOf<List<String>>()
@@ -344,6 +383,15 @@ class PackViewModelTest {
     }
 
     @Test
+    fun theTicketsStillToShowGoToTheHostWithTheAlarms() = runTest {
+        val model = model({ example }, "2026-04-11T08:00")
+        val handed = mutableListOf<List<String>>()
+        model.tickets = { all -> handed += all.map { "${it.key} ${it.from} ${it.until} ${it.papers.size}" } }
+        runCurrent()
+        assertEquals(listOf(listOf("2026-04-11.blocks.2 2026-04-11T10:30 2026-04-11T13:00 1")), handed)
+    }
+
+    @Test
     fun aQuestionIsOfferedOutsideTheAppAndOpensTheScreenAtIt() = runTest {
         val model = model({ asking }, "2026-04-11T11:30")
         runCurrent()
@@ -367,11 +415,94 @@ class PackViewModelTest {
         runCurrent()
         assertEquals("is it far?||", label())
         var asked = "" to ""
-        model.assistant = { question, facts -> asked = question to facts.json(); "about ten minutes" }
+        model.assistant = Model { orders, said, _ -> asked = orders to said; "about ten minutes" }
         model.act("say", Value.Null)
         runCurrent()
         assertEquals("is it far?|about ten minutes|true", label())
-        assertEquals("is it far?" to """[{"id":"now","ask":"What now?","answer":"a walk","shortcut":true}]""", asked)
+        val facts = """[{"id":"now","ask":"What now?","answer":"a walk","shortcut":true}]"""
+        assertEquals(ORDERS to "The facts:\n$facts\n\nThe question: is it far?", asked)
+    }
+
+    @Test
+    fun aSearchOnlineGetsTheAreaAndItsPagesOpenInTheBrowser() = runTest {
+        val model = model({ asking }, "2026-04-11T11:30")
+        runCurrent()
+        val texts = { (model.state.value as PackState.Showing).view.tree.nodes.map { it.props["text"].text() } }
+        var looked = 0
+        model.area = { _, _ -> looked++; "Gràcia" }
+        val opened = mutableListOf<String>()
+        model.link = { opened += it }
+        model.moved(41.4, 2.15)
+        model.act("ask", Value.Null)
+        model.act("show", Value.Text("a bar?"))
+        // The phone's model has no web, so where the phone is is never looked up.
+        model.assistant = Model { _, _, _ -> "no idea" }
+        model.act("say", Value.Null)
+        runCurrent()
+        assertEquals(0, looked)
+        model.assistant = object : Model {
+            override suspend fun reply(orders: String, said: String, schema: Value?) = ""
+            override suspend fun search(question: String, facts: Value?, area: suspend () -> String) =
+                Answer("try ${area()}", listOf(Source("A bar", "https://a.example")))
+        }
+        model.act("say", Value.Null)
+        runCurrent()
+        assertEquals(listOf("a bar?|try Gràcia|true", "A bar"), texts())
+        assertEquals(1, looked)
+        model.act("page", Value.Text("https://a.example"))
+        model.act("page", Value.Text("javascript:alert(1)"))
+        runCurrent()
+        assertEquals(listOf("https://a.example"), opened)
+        // Under a pretend clock the real position is left out: only the pretended place goes.
+        model.shift = 3600
+        model.act("say", Value.Null)
+        runCurrent()
+        assertEquals("a bar?|try the old town|true", texts()[0])
+        assertEquals(1, looked)
+        model.shift = 0
+        // With no position, the area is the one the pack names.
+        model.unpinned()
+        model.act("say", Value.Null)
+        runCurrent()
+        assertEquals("a bar?|try the old town|true", texts()[0])
+    }
+
+    @Test
+    fun aChangeInWordsIsKeptOnlyWhenItFitsAndThePersonSaysYes() = runTest {
+        val facts = Facts(File(temp.root, "facts"))
+        val model = model({ example }, "2026-04-11T11:30", facts)
+        runCurrent()
+        for (action in listOf("agenda", "adjust")) model.act(action, Value.Null)
+        runCurrent()
+        val labels = { (model.state.value as PackState.Showing).view.tree.nodes.map { (it.props["label"] ?: it.props["text"]).text() } }
+        val kept = facts.read("one-day")
+        var by = 15
+        var sent = ""
+        model.assistant = Model { orders, said, schema ->
+            sent = said
+            assertEquals(CHANGE to SCHEMA, orders to schema)
+            """{"action": "move", "arg": "{\"block\": \"2026-04-11.blocks.3\", \"by\": $by}", "says": "Lunch later"}"""
+        }
+        model.act("type", Value.Text("lunch later"))
+        model.act("propose", Value.Null)
+        runCurrent()
+        assertTrue(sent, sent.startsWith("The actions:\nmove {block") && sent.endsWith("The request: lunch later"))
+        assertTrue(labels().containsAll(listOf("Lunch later", "Do it")))
+        assertEquals(kept, facts.read("one-day"))
+        model.act("accept", Value.Null)
+        runCurrent()
+        assertTrue(facts.read("one-day").orEmpty().contains("2026-04-11.blocks.3"))
+        // Past midnight it does not fit: the words show, with no way to keep them.
+        by = 600
+        model.act("type", Value.Text("much later"))
+        model.act("propose", Value.Null)
+        runCurrent()
+        assertTrue(labels().containsAll(listOf("Lunch later", "No change here does that")))
+        assertTrue("Do it" !in labels())
+        val after = facts.read("one-day")
+        model.act("accept", Value.Null)
+        runCurrent()
+        assertEquals(after, facts.read("one-day"))
     }
 
     @Test

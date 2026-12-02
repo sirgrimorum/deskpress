@@ -115,6 +115,7 @@ pub fn validate(manifest: &Value, content: &Value, theme: Option<&Value>) -> Rep
         people: HashSet::new(),
         kids: false,
         types: BTreeSet::new(),
+        block_ids: HashSet::new(),
     };
     c.pack(manifest, content, theme);
     let (_, defined) = crate::define::define(manifest);
@@ -135,6 +136,8 @@ struct Checker<'a> {
     kids: bool,
     /// The block types the days use, for the ones a pack in another language has not named.
     types: BTreeSet<String>,
+    /// The block ids of the day being checked; an option's own stay with that option.
+    block_ids: HashSet<String>,
 }
 
 impl Checker<'_> {
@@ -563,7 +566,8 @@ impl Checker<'_> {
             }
             if let Some(spot) = keymap.field(pt, "point", "at") {
                 pinned = true;
-                self.point_at(&pat, spot, around);
+                let clue = truthy(keymap.field(pt, "point", "clue"));
+                self.point_at(&pat, spot, around, clue);
             }
             if self.kids && !truthy(keymap.field(pt, "point", "for_kids")) {
                 self.r.warn(
@@ -578,8 +582,9 @@ impl Checker<'_> {
         }
     }
 
-    /// A point's own position, and whether the map kept offline around its place reaches it.
-    fn point_at(&mut self, at: &str, spot: &Value, around: Option<&Region>) {
+    /// A point's own position, and whether the map kept offline around its place reaches it. Only
+    /// a hunt's clue has a radius: how near counts as found.
+    fn point_at(&mut self, at: &str, spot: &Value, around: Option<&Region>, clue: bool) {
         let Some(coords) = spot.as_map() else {
             self.r.error(format!("{at}.at"), "has to be a mapping with lat and lon");
             return;
@@ -587,7 +592,7 @@ impl Checker<'_> {
         if !self.coordinates(at, coords) {
             return;
         }
-        if coords.get("radius_m").is_some() {
+        if coords.get("radius_m").is_some() && !clue {
             self.r.warn(format!("{at}.at.radius_m"), "a point has no radius, only where it is");
         }
         let (Some(c), Some(p)) = (around, region("", spot)) else { return };
@@ -634,6 +639,7 @@ impl Checker<'_> {
                     self.r.warn(format!("{at}.who"), message);
                 }
             }
+            self.block_ids.clear();
             let (blocks, fixed, options) = (read("blocks"), read("fixed"), read("options"));
             if blocks.is_none() && fixed.is_none() && options.is_none() {
                 self.r.warn(&at, "no blocks and no options, so this day has nothing to show");
@@ -749,10 +755,12 @@ impl Checker<'_> {
             if read("recommended") == Some(&Value::Bool(true)) {
                 recommended += 1;
             }
+            let day = self.block_ids.clone();
             match read("blocks") {
                 Some(blocks) => self.blocks(&format!("{oat}.blocks"), blocks),
                 None => self.r.error(&oat, "an option with no blocks is an idea, not an option"),
             }
+            self.block_ids = day;
         }
         if recommended == 0 {
             self.r.warn(
@@ -1474,7 +1482,7 @@ places:
   town:
     name: Town
     at: {lat: 38.7, lon: -9.1, radius_m: 5000}
-    points: [{id: square, name: Square, at: {lat: 38.718, lon: -9.1}}]
+    points: [{id: square, name: Square, at: {lat: 38.718, lon: -9.1}}, {id: cross, name: Cross, clue: Up, at: {lat: 38.7, lon: -9.1, radius_m: 20}}]
   loose:
     name: Loose
     in_order: true
@@ -1687,6 +1695,34 @@ days:
             "days:\n  - {date: 2026-04-11, title: x, blocks: [['10:00', 'x', {place: azulejo}]]}",
             "this pack has no places, so \"azulejo\" points at nothing",
         );
+    }
+
+    #[test]
+    fn a_block_id_is_an_id_once_a_day_and_once_an_option() {
+        let content = "days:
+  - date: 2026-04-11
+    title: x
+    blocks:
+      - ['09:00', 'x', {id: walk}]
+      - ['10:00', 'x', {id: walk}]
+      - ['11:00', 'x', {id: Big-Walk}]
+  - date: 2026-04-12
+    title: x
+    blocks: [['09:00', 'x', {id: walk}]]
+    options:
+      - {id: coast, name: Coast, recommended: true, blocks: [['10:00', 'a', {id: swim}]]}
+      - {id: hill, name: Hill, blocks: [['10:00', 'b', {id: swim}], ['11:00', 'c', {id: walk}]]}
+";
+        let s = said(&with("", content, None));
+        let twice = "\"walk\" is used twice on this day, so an edit to one lands on both";
+        for needle in [
+            format!("days.2026-04-11.blocks[1].id: {twice}"),
+            "days.2026-04-11.blocks[2].id: \"Big-Walk\" is not an id".into(),
+            format!("options[1].blocks[1].id: {twice}"),
+        ] {
+            assert!(s.contains(&needle), "wanted {needle:?} in:\n{s}");
+        }
+        assert_eq!(s.matches("used twice").count(), 2, "{s}");
     }
 
     #[test]

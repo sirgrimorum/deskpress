@@ -13,6 +13,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
 import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.location.Geocoder
+import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.RingtoneManager
@@ -57,6 +59,7 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.content.edit
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -69,6 +72,7 @@ import dev.deskpress.engine.Taken
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.time.Duration
 import java.time.LocalDateTime
 import java.time.ZoneId
 import kotlinx.coroutines.CompletableDeferred
@@ -79,7 +83,7 @@ import kotlinx.coroutines.withContext
 import org.maplibre.android.MapLibre
 
 /** The pack a fresh install opens: a folder of the repo's examples, shipped as assets. */
-private const val PACK = "one-day"
+internal const val PACK = "one-day"
 
 /** The folder the person picked, kept across runs with its read and write permission. */
 private const val FOLDER = "folder"
@@ -87,6 +91,7 @@ private const val SCALE = "scale"
 private const val NAVIGATOR = "navigator"
 private const val SHIFT = "shift"
 private const val AT = "at"
+private const val ONLINE = "online"
 private const val KEPT = "kept"
 private const val KEPT_BYTES = "kept_bytes"
 
@@ -133,8 +138,10 @@ class MainActivity : FragmentActivity() {
      * pack answers is drawn in the app and never handed over (decision 0027).
      */
     private fun offer(questions: List<Shortcut>) {
-        val room = ShortcutManagerCompat.getMaxShortcutCountPerActivity(this)
-        val shortcuts = questions.take(room).map { q ->
+        // The ticket showing now keeps its place (decision 0042).
+        val ticket = ShortcutManagerCompat.getDynamicShortcuts(this).filter { it.id == TICKET }
+        val room = ShortcutManagerCompat.getMaxShortcutCountPerActivity(this) - ticket.size
+        val shortcuts = ticket + questions.take(room).map { q ->
             val open = Intent(this, MainActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
                 .putExtra(QUESTION, q.id)
@@ -169,7 +176,7 @@ class MainActivity : FragmentActivity() {
             var page by rememberSaveable { mutableStateOf<String?>(null) }
             var shell by remember {
                 mutableStateOf(
-                    Shell(prefs.getFloat(SCALE, 1f), prefs.getString(NAVIGATOR, "").orEmpty(), prefs.getLong(SHIFT, 0), prefs.getString(AT, "").orEmpty()),
+                    Shell(prefs.getFloat(SCALE, 1f), prefs.getString(NAVIGATOR, "").orEmpty(), prefs.getLong(SHIFT, 0), prefs.getString(AT, "").orEmpty(), prefs.getString(ONLINE, "").orEmpty()),
                 )
             }
             val picker = rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
@@ -201,6 +208,29 @@ class MainActivity : FragmentActivity() {
                     val overlay = Overlay(File(filesDir, "packs/$PACK"))
                     PackViewModel({ overlay.over(assets.pack(PACK)) }, now, facts = facts, write = overlay::write)
                 }.also { it.shift = shell.shift }
+            }
+
+            // The keys to a model online, sealed like a pack's secrets, one per company (decision 0041).
+            val keys = remember { Secrets(File(filesDir, "keys")) }
+            // The shell's settings kept; a clock moved redraws, a position let go is tracked again,
+            // and a model online let go takes its key with it.
+            val reshell = { new: Shell ->
+                val moved = new.shift != shell.shift
+                val unpinned = shell.at.pinned() != null && new.at.pinned() == null
+                Provider.entries.firstOrNull { it.name == shell.online && it.name != new.online }?.let { keys.forget(it.host) }
+                shell = new
+                prefs.edit {
+                    putFloat(SCALE, new.scale)
+                    putString(NAVIGATOR, new.navigator)
+                    putLong(SHIFT, new.shift)
+                    putString(AT, new.at)
+                    putString(ONLINE, new.online)
+                }
+                if (moved) {
+                    model.shift = new.shift
+                    model.redraw()
+                }
+                if (unpinned) model.unpinned()
             }
 
             val scope = rememberCoroutineScope()
@@ -340,20 +370,31 @@ class MainActivity : FragmentActivity() {
             // notify once a session, and never under a frozen clock.
             var notifyAsked by rememberSaveable { mutableStateOf(false) }
             val askNotify = rememberLauncherForActivityResult(RequestPermission()) { granted ->
-                if (!granted) say("Without notifications, the alarms stay silent.")
+                if (!granted) say("Without notifications, the alarms stay silent and no ticket shows on the lock screen.")
             }
 
             LaunchedEffect(model) {
                 if (frozen == null) {
                     val app = applicationContext
+                    val wanted = { any: Boolean ->
+                        if (any && !app.canNotify() && !notifyAsked) {
+                            notifyAsked = true
+                            askNotify.launch(POST_NOTIFICATIONS)
+                        }
+                    }
                     val ringer = Ringer(app)
                     model.alarms = { all ->
                         val rings = rings(all, model.timezone, System.currentTimeMillis())
                         ringer.set(rings)
-                        if (rings.isNotEmpty() && !app.canNotify() && !notifyAsked) {
-                            notifyAsked = true
-                            askNotify.launch(POST_NOTIFICATIONS)
-                        }
+                        wanted(rings.isNotEmpty())
+                    }
+                    // The tickets' papers are read from the folder open now, the bundled pack's when none.
+                    val ticketer = Ticketer(app)
+                    val shelf = folder
+                    model.tickets = { all ->
+                        val passes = passes(all, model.timezone, System.currentTimeMillis())
+                        ticketer.set(passes, shelf)
+                        wanted(passes.isNotEmpty())
                     }
                 }
                 model.allow = { hosts ->
@@ -377,7 +418,14 @@ class MainActivity : FragmentActivity() {
                 model.call = this@MainActivity::dial
                 model.show = { file, title -> doc = file to title }
                 model.map = this@MainActivity::map
+                model.pretend = { at, place ->
+                    val regions = (model.state.value as? PackState.Showing)?.view?.watch?.regions.orEmpty()
+                    val pin = regions.firstOrNull { it.id == place }?.let { "${it.lat},${it.lon}" }.orEmpty()
+                    reshell(shell.copy(shift = Duration.between(now(model.timezone), at).seconds, at = pin))
+                }
                 model.route = { navigate(Uri.parse(directions(it))) }
+                model.area = { lat, lon -> withContext(Dispatchers.IO) { area(lat, lon) } }
+                model.link = { open(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
                 model.sync = { at ->
                     if (canCalendar()) begin(at)
                     else {
@@ -391,22 +439,42 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            // The phone's own model where there is one (decision 0027), else no assistant at all.
-            DisposableEffect(model) {
-                var own: Assistant? = null
+            // The phone's own model where there is one (decision 0027), else the one picked in
+            // Settings with the person's key, which goes only to that company (decision 0041).
+            var own by remember { mutableStateOf<Boolean?>(null) }
+            DisposableEffect(model, shell.online) {
+                var found: Assistant? = null
                 val setup = scope.launch {
-                    val found = Assistant.on() ?: return@launch
-                    own = found
-                    model.assistant = found::ask
+                    found = Assistant.on()
+                    own = found != null
+                    model.assistant = found ?: Provider.entries.firstOrNull { it.name == shell.online }?.let { p ->
+                        val key = withContext(Dispatchers.IO) { keys.read(p.host) } ?: run {
+                            val answer = CompletableDeferred<String?>()
+                            asking = Asking.Secret(p.label, p.host, answer)
+                            answer.await()?.also { withContext(Dispatchers.IO) { keys.write(p.host, it) } }
+                        }
+                        if (key == null) reshell(shell.copy(online = ""))
+                        key?.let {
+                            Online(p, it, refused = {
+                                say("${p.label} turned the key down. Pick it again in Settings to give another.")
+                                reshell(shell.copy(online = ""))
+                            })
+                        }
+                    }
                 }
                 onDispose {
                     setup.cancel()
                     model.assistant = null
-                    own?.close()
+                    found?.close()
                 }
             }
 
             val state by model.state.collectAsStateWithLifecycle()
+            // Back in front, the clock may have passed a change while the phone slept (decision 0013).
+            LifecycleResumeEffect(model) {
+                model.redraw()
+                onPauseOrDispose {}
+            }
 
             // A pack with regions, or an open map, asks once for the position and follows it while started.
             val fenced = (state as? PackState.Showing)?.view?.watch?.regions?.isNotEmpty() == true || guide != null
@@ -425,14 +493,16 @@ class MainActivity : FragmentActivity() {
             val kid = tree?.kid == true
             val alarm = tree?.nodes?.firstOrNull { it.kind == "Screen" }?.props?.get("alarm")?.text() == "true"
 
-            // A child holds the phone: pin the app so it cannot be left. Not under a frozen
-            // clock: the e2e flows would meet the system's pin dialog, which outlives the app.
-            LaunchedEffect(kid) {
+            // A child meets the alarm: pin the app until a parent takes the phone back; elsewhere
+            // they may leave it, for the camera. Not under a frozen clock: the e2e flows would meet
+            // the system's pin dialog, which outlives the app.
+            val lock = kid && alarm
+            LaunchedEffect(lock) {
                 if (frozen != null) return@LaunchedEffect
                 val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
                 val pinned = am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
                 try {
-                    if (kid && !pinned) startLockTask() else if (!kid && pinned) stopLockTask()
+                    if (lock && !pinned) startLockTask() else if (!lock && pinned) stopLockTask()
                 } catch (_: IllegalStateException) {
                     // Where the device does not allow pinning, the app simply stays unpinned.
                 }
@@ -455,7 +525,7 @@ class MainActivity : FragmentActivity() {
             val dark = isSystemInDarkTheme()
             // A picture a pack carries, for the maps it draws. Unreadable is no picture.
             val packFile = remember(folder) {
-                { path: String -> runCatching { file(folder, path) }.getOrNull() }
+                { path: String -> runCatching { packFile(folder, path) }.getOrNull() }
             }
             val would = remember(model) { model::would }
             CompositionLocalProvider(LocalShell provides shell, LocalPackFile provides packFile, LocalGuide provides walk, LocalWould provides would) {
@@ -465,7 +535,7 @@ class MainActivity : FragmentActivity() {
                     val open = doc
                     val menu =
                         remember(picker, model) {
-                            Menu({ picker.launch(null) }, { page = "check" }, { page = "design" }, { page = "settings" }, send, { taker.launch(arrayOf("*/*")) })
+                            Menu({ picker.launch(null) }, { page = "check" }, { page = "design" }, { page = "settings" }, send, { taker.launch(arrayOf("*/*")) }, { reshell(shell.copy(shift = 0, at = "")) })
                         }
                     when (val s = syncing) {
                         is Syncing.Pick -> PickCalendar(s.calendars, { id ->
@@ -490,7 +560,7 @@ class MainActivity : FragmentActivity() {
                     when {
                         // On paper while a keep runs: the network is on, and the kept style would pan onto it.
                         walking != null -> Guide(walking, kept.isNotEmpty() && keeping == null, model.position) { guide = null }
-                        open != null -> Document(state, open.second, { file(folder, open.first) }) { doc = null }
+                        open != null -> Document(holder(state).second, open.second, { packFile(folder, open.first) }) { doc = null }
                         page == "check" -> Check(state, close)
                         page == "design" -> Design(state, model::edit, { copy -> unwritten = copy; copier.launch(copy.file.substringAfterLast('/')) }, close)
                         page == "settings" -> {
@@ -527,24 +597,9 @@ class MainActivity : FragmentActivity() {
                                 } else {
                                     listOfNotNull(("Keep the trip's maps" to keepAll).takeIf { wanted.isNotEmpty() }, ((if (sure) "Really delete" else "Delete") to forgetAll).takeIf { kept.isNotEmpty() })
                                 }
-                            Settings(shell, { now(model.timezone) }, remember { navigators() }, regions, offline(kept, keptBytes, wanted, keeping), offers, { new ->
-                                val moved = new.shift != shell.shift
-                                val unpinned = shell.at.pinned() != null && new.at.pinned() == null
-                                shell = new
-                                prefs.edit {
-                                    putFloat(SCALE, new.scale)
-                                    putString(NAVIGATOR, new.navigator)
-                                    putLong(SHIFT, new.shift)
-                                    putString(AT, new.at)
-                                }
-                                if (moved) {
-                                    model.shift = new.shift
-                                    model.redraw()
-                                }
-                                if (unpinned) model.unpinned()
-                            }, close)
+                            Settings(shell, { now(model.timezone) }, remember { navigators() }, regions, offline(kept, keptBytes, wanted, keeping), offers, own == false, reshell, close)
                         }
-                        else -> PackScreen(state, model::act, menu, pretend(shell, shown?.view?.watch?.regions.orEmpty()))
+                        else -> PackScreen(state, model::act, menu, pretend(shell, shown?.view?.watch?.regions.orEmpty(), now(model.timezone).plusSeconds(shell.shift)))
                     }
                 }
             }
@@ -564,6 +619,12 @@ class MainActivity : FragmentActivity() {
     private fun dial(number: String) {
         open(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)))
     }
+
+    /** The neighbourhood, city and country at `lat`, `lon`, by the phone's geocoder; empty with none. */
+    @Suppress("DEPRECATION") // The listener form needs API 33.
+    private fun area(lat: Double, lon: Double): String =
+        runCatching { Geocoder(this).getFromLocation(lat, lon, 1)?.firstOrNull() }.getOrNull()
+            ?.let { listOfNotNull(it.subLocality, it.locality, it.countryName).distinct().joinToString(", ") }.orEmpty()
 
     /** A map app at `lat`, `lon` with a pin named `label`. */
     private fun map(lat: Double, lon: Double, label: String) {
@@ -615,10 +676,11 @@ class MainActivity : FragmentActivity() {
     @SuppressLint("MissingPermission")
     private fun track(model: PackViewModel, fenced: Boolean): () -> Unit {
         val manager = getSystemService(LocationManager::class.java)
-        val listener = LocationListener { model.moved(it.latitude, it.longitude) }
+        val fix = { at: Location -> model.moved(at.latitude, at.longitude, if (at.hasAccuracy()) at.accuracy.toDouble() else 0.0) }
+        val listener = LocationListener { fix(it) }
         return try {
             val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).filter(manager::isProviderEnabled)
-            providers.mapNotNull(manager::getLastKnownLocation).maxByOrNull { it.time }?.let { model.moved(it.latitude, it.longitude) }
+            providers.mapNotNull(manager::getLastKnownLocation).maxByOrNull { it.time }?.let(fix)
             val (every, meters) = if (fenced) 5_000L to 10f else 60_000L to 50f
             providers.forEach { manager.requestLocationUpdates(it, every, meters, listener, Looper.getMainLooper()) }
             ({ manager.removeUpdates(listener) })
@@ -626,10 +688,6 @@ class MainActivity : FragmentActivity() {
             {}
         }
     }
-
-    /** The bytes of `path` in the pack: the picked folder's, or the bundled pack's. */
-    private fun file(folder: String?, path: String): ByteArray =
-        folder?.let { bytes(Uri.parse(it), path) } ?: assets.open("$PACK/$path").use { it.readBytes() }
 
     /**
      * Asks for the phone's own lock: a fingerprint, a face, or the PIN or pattern. A phone with no

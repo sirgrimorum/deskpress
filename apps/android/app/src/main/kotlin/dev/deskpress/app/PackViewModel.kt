@@ -11,6 +11,7 @@ import dev.deskpress.engine.LoadException
 import dev.deskpress.engine.LoadedPack
 import dev.deskpress.engine.Plan
 import dev.deskpress.engine.Taken
+import dev.deskpress.engine.Ticket
 import dev.deskpress.engine.Value
 import dev.deskpress.engine.View
 import dev.deskpress.engine.World
@@ -85,6 +86,8 @@ class PackViewModel(
     val position: StateFlow<Pair<Double, Double>?> = _position.asStateFlow()
     // The regions of the pack around the device.
     private var inside = emptyList<String>()
+    // The last fix that moved the regions, and its margin: a new screen's regions are checked against it.
+    private var fix: Triple<Double, Double, Double>? = null
     /** The clock set by hand, in seconds on top of `now`. */
     var shift = 0L
     // The modules being fetched, and whether the person said no to fetching this session.
@@ -100,16 +103,25 @@ class PackViewModel(
 
     // A map at a point, the day's stops as directions, and what to do asked with no position.
     var map: (lat: Double, lon: Double, label: String) -> Unit = { _, _, _ -> }
+    // A block tried out: the clock set to its moment and the position to its place, by the activity.
+    var pretend: (at: LocalDateTime, place: String) -> Unit = { _, _ -> }
     var route: (stops: List<Stop>) -> Unit = {}
     var unlocated: () -> Unit = {}
+
+    // The neighbourhood and city around a position, asked only for a question that may search the
+    // web (decision 0043); and a web page in the browser.
+    var area: suspend (lat: Double, lon: Double) -> String = { _, _ -> "" }
+    var link: (url: String) -> Unit = {}
 
     // A calendar sync of a scope: the whole trip when empty, a date, or one event id.
     var sync: (scope: String) -> Unit = {}
 
-    // The phone's own model, where it has one: a question and the only facts it may answer from,
-    // and what it said. Null on a phone without one, and then `can.assistant` is false and the
-    // pack shows no box to type in.
-    var assistant: (suspend (question: String, facts: Value) -> String)? = null
+    // The phone's own model, else one online with the person's key (decision 0041). Null with
+    // neither, and then `can.assistant` is false and the pack shows no box to type in.
+    var assistant: Model? = null
+
+    // A change the model proposed and the engine would store, waiting for the person to say yes.
+    private var pending: Proposal? = null
 
     // Whether the pack may fetch from these hosts, a secret by its name for the host it goes to
     // (null when there is none), and forgetting one the server turned down: the activity asks the
@@ -120,6 +132,13 @@ class PackViewModel(
 
     // The phone's alarm service, handed every alarm still to ring each time the pack or its facts change.
     var alarms: (List<Alarm>) -> Unit = {}
+        set(value) {
+            field = value
+            ring()
+        }
+
+    // And every ticket still to show outside the app (decision 0042), at the same times.
+    var tickets: (List<Ticket>) -> Unit = {}
         set(value) {
             field = value
             ring()
@@ -225,14 +244,41 @@ class PackViewModel(
                         else if (then.isNotEmpty()) act(then, point(at.first, at.second))
                     }
                     "calendar.sync" -> sync(cmd.args["scope"].text())
+                    "clock.try" -> {
+                        val at = runCatching { LocalDateTime.parse("${cmd.args["date"].text()}T${cmd.args["time"].text()}") }.getOrNull()
+                        if (at != null) pretend(at, cmd.args["place"].text())
+                    }
                     // The orders are the host's; the pack's words go in as data (decision 0027).
                     "assistant.ask" -> {
                         val ask = assistant
                         val then = cmd.args["then"].text()
                         if (ask != null && then.isNotEmpty()) {
-                            val said = ask(cmd.args["question"].text(), cmd.args["facts"] ?: Value.Null)
-                            act(then, Value.Text(said))
+                            // The device's area when it has a position, else the one the pack names; only
+                            // that one under a pretend clock, so the real place never mixes with the pretended day.
+                            val area: suspend () -> String = {
+                                _position.value?.takeIf { shift == 0L }?.let { area(it.first, it.second) }.orEmpty().ifEmpty { cmd.args["near"].text() }
+                            }
+                            val got = ask.search(cmd.args["question"].text(), cmd.args["facts"], area)
+                            val sources = got.sources.map { Value.Fields(listOf(Field("title", Value.Text(it.title)), Field("url", Value.Text(it.url)))) }
+                            act(then, Value.Fields(listOf(Field("says", Value.Text(got.says)), Field("sources", Value.Items(sources)))))
                         }
+                    }
+                    "link.open" -> cmd.args["url"].text().takeIf { it.startsWith("https://") }?.let(link)
+                    // Only proposed: it fits when the engine would store it, and waits for a yes (decision 0041).
+                    "assistant.change" -> {
+                        val ask = assistant
+                        val then = cmd.args["then"].text()
+                        if (ask != null && then.isNotEmpty()) {
+                            val asked = request(cmd.args["request"].text(), cmd.args["facts"], cmd.args["actions"].text())
+                            val got = proposal(ask.reply(CHANGE, asked, SCHEMA))
+                            pending = got?.takeIf { it.action.isNotEmpty() && would(it.action, it.arg) }
+                            val says = Field("says", Value.Text(got?.says.orEmpty()))
+                            act(then, Value.Fields(listOf(says, Field("fits", Value.Bool(pending != null)))))
+                        }
+                    }
+                    "assistant.apply" -> pending?.let {
+                        pending = null
+                        act(it.action, it.arg)
                     }
                     "map.open" -> {
                         val lat = (cmd.args["lat"] as? Value.Number)?.value
@@ -272,16 +318,18 @@ class PackViewModel(
     }
 
     /**
-     * The device is at `lat`, `lon`. The engine is asked again only when that changes the regions
-     * it is inside, or on the first position, which makes `away` mean something.
+     * The device is at `lat`, `lon`, give or take `accuracy` metres. The engine is asked again only
+     * when that changes the regions it is inside, or on the first position, which makes `away` mean
+     * something. A rough fix after that changes none.
      */
-    fun moved(lat: Double, lon: Double) {
+    fun moved(lat: Double, lon: Double, accuracy: Double = 0.0) {
         val regions = (_state.value as? PackState.Showing)?.view?.watch?.regions.orEmpty()
-        val now = inside(regions, lat, lon)
+        val now = inside(regions, lat, lon, accuracy.coerceAtMost(ROUGH_M))
         val first = _position.value == null
         _position.value = lat to lon
-        if (!first && now == inside) return
+        if (!first && (now == inside || accuracy > ROUGH_M)) return
         inside = now
+        fix = Triple(lat, lon, accuracy.coerceAtMost(ROUGH_M))
         redraw()
     }
 
@@ -289,6 +337,7 @@ class PackViewModel(
     fun unpinned() {
         _position.value = null
         inside = emptyList()
+        fix = null
         redraw()
     }
 
@@ -430,19 +479,28 @@ class PackViewModel(
         // Only the latest ask is handed on, so an older list never lands last.
         ringing?.cancel()
         ringing = viewModelScope.launch {
-            val all =
+            val (all, shown) =
                 try {
-                    withContext(io) { pack.alarms(here(now(timezone))) }
+                    withContext(io) { here(now(timezone)).let { pack.alarms(it) to pack.tickets(it) } }
                 } catch (_: CallException.Refused) {
                     return@launch
                 }
             alarms(all)
+            tickets(shown)
         }
     }
 
     /** One timer, until the moment the engine said its answer changes, and any sync now due. */
     private fun watch() {
         refresh("")
+        // A region the screen watches only now, a hunt's next spot, may already be where the device is.
+        fix?.let { (lat, lon, margin) ->
+            val now = inside((_state.value as? PackState.Showing)?.view?.watch?.regions.orEmpty(), lat, lon, margin)
+            if (!inside.containsAll(now)) {
+                inside = now
+                redraw()
+            }
+        }
         timer?.cancel()
         val until = (_state.value as? PackState.Showing)?.view?.watch?.until
         if (until.isNullOrEmpty()) return
