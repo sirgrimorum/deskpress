@@ -1,19 +1,19 @@
 [versions]
 agp = "9.5.3"
 kotlin = "2.5.0"
-compose-bom = "2026.11.01"
+compose-bom = "2026.12.00"
 activity = "1.13.0"
 lifecycle = "2.11.0"
 documentfile = "1.1.0"
 coroutines = "1.11.0"
 jna = "5.19.1"
-biometric = "1.1.0"
+biometric = "1.4.0"
 core = "1.19.1"
 fragment = "1.9.1"
 junit = "4.13.2"
 kover = "0.9.11"
 genai = "1.0.0-beta4"
-maplibre = "13.6.1"
+maplibre = "13.8.0"
 
 [libraries]
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }
